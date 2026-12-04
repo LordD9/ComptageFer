@@ -263,7 +263,7 @@ def test_the_clause_uses_one_placeholder_per_trip(tmp_path):
     colonne. Les deux cassent au premier vrai appel, donc le test les
     attrape ici plutot qu'en production.
     """
-    client = _site(tmp_path)
+    _site(tmp_path)
     filtres = lire("", "", "", "TER_LYON_VALENCE", lignes_disponibles=lambda _: {"route_id": "L"})
     trips = frozenset({"LYON_VAL_1", "LYON_VAL_2"})
 

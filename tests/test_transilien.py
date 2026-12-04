@@ -17,13 +17,11 @@ import io
 import sqlite3
 import zipfile
 from datetime import datetime, timedelta
-from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pytest
 
 import comptagefer.app as app_module
-import comptagefer.timetable as timetable_module
 from comptagefer.app import TRANSILIEN_URL, _timetable_has_transilien, ensure_referential
 from comptagefer.offer import import_stop_names
 from comptagefer.timetable import TRANSILIEN, find_line, import_timetable, kind_of, listed_trips

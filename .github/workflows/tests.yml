@@ -30,6 +30,9 @@ jobs:
       - name: Installer Chromium
         run: python -m playwright install --with-deps chromium
 
+      - name: Lint
+        run: ruff check .
+
       - name: Tests
         run: pytest -q
 
@@ -42,3 +45,24 @@ jobs:
             .pytest_cache/
             test-results/
           retention-days: 7
+
+  pr:
+    # Contrôle de forme d'une PR : préfixe de branche, et un test avec un fix.
+    # L'historique complet est nécessaire au `git diff base...HEAD`.
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Vérifier la branche et le titre
+        env:
+          BRANCHE: ${{ github.head_ref }}
+          TITRE: ${{ github.event.pull_request.title }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: python tools/verifier_pr.py

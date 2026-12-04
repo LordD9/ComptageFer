@@ -9,7 +9,7 @@ et c'est exactement ce que le formulaire de `/comptages` faisait : chaque
 le navigateur les répartissait dans ses colonnes alternativement.
 
 C'est la différence entre « le code dit ce qu'il veut dire » et « la page
-montre ce que le code veut dire » — voir `docs/regles.md` § 3.
+montre ce que le code veut dire »: seul un navigateur le montre.
 
 Le viewport est ici celui d'un écran large, et **pas** celui de la fixture
 `page` de `conftest.py`, qui est un iPhone : c'est le défaut qui n'existe

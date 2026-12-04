@@ -51,7 +51,7 @@ def test_table_retour_migree_idempotemment_sans_alterer_saisie_existante(tmp_pat
             )"""
         )
         db.execute("INSERT INTO retour VALUES (7, 'retour existant', '2026-10-14T00:00:00+00:00', 0)")
-    app = create_app(tmp_path)
+    create_app(tmp_path)
     create_app(tmp_path)
     with sqlite3.connect(database) as db:
         assert db.execute("SELECT client_id FROM saisie").fetchone() == ("existant",)

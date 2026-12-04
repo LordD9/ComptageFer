@@ -15,8 +15,7 @@ même journée est un relevé écrit deux fois.
 **Les coefficients ne sont pas calibrés.** Ils sont lisibles, pas mesurés : la
 calibration se fait sur la base réelle, avec `tools/calibrer_score.py`, et c'est
 elle qui décide de ces nombres. Une distribution inventée ici ferait de
-`/classement` une illustration du score plutôt que le score. C'est dit dans
-`docs/projet.md` (phase 9) et dans la sortie de l'outil.
+`/classement` une illustration du score plutôt que le score. C'est dit dans la sortie de l'outil.
 
 Un relevé anonyme n'a pas de compte : il compte dans les données et il n'entre
 dans aucun score. Ce n'est pas un relevé raté.
@@ -212,8 +211,7 @@ def _scores(connection: sqlite3.Connection, coeff: Coeff) -> dict[str, Points]:
     """Le score de chaque compte, en un passage sur `saisie`.
 
     Une requête et une boucle, pas une requête par compte : avec quelques milliers
-    de relevés, une requête par compte est le N+1 que `docs/regles.md` §4
-    interdit.
+    de relevés, une requête par compte est un N+1.
 
     La redondance est éliminée par groupe : un même couple par un même compte dans
     la même journée ne rapporte qu'une fois. La clé est (compte, couple, jour) et

@@ -19,6 +19,7 @@ test = [
   "pytest>=8.0",
   "httpx2>=2.0",
   "pytest-playwright>=0.6",
+  "ruff>=0.6",
 ]
 
 [tool.setuptools]
@@ -30,6 +31,11 @@ packages = ["comptagefer"]
 # carte retombe en segment droit sur toute installation. `*.js` est le script
 # hors ligne de la saisie.
 comptagefer = ["*.js", "data/*.json"]
+
+[tool.ruff.lint]
+# Seulement les erreurs qui sont des bugs : imports inutilisés, noms jamais
+# lus ou redéfinis (F), erreurs de syntaxe (E9). Pas de règle de style.
+select = ["F", "E9"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

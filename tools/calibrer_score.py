@@ -2,12 +2,10 @@
 
     python tools/calibrer_score.py data/app.db
 
-Le plan (`docs/projet.md`, phase 9, vague 3) dit que les coefficients « ne sont
-pas choisis dans ce document » et qu'une fonction de score unique et paramétrée
-« produit une distribution sur la base réelle — et la distribution décide des
-coefficients ». C'est cet outil qui produit cette distribution. Il ne choisit rien
-et il ne modifie rien : il sort des chiffres, et la décision reste écrite, avec
-ses trois questions, dans le plan.
+Les coefficients ne sont pas choisis a priori : une fonction de score unique et
+paramétrée produit une distribution sur la base réelle, et la distribution décide
+des coefficients. C'est cet outil qui produit cette distribution. Il ne choisit
+rien et il ne modifie rien : il sort des chiffres.
 
 Il refuse de tourner sur une base sans relevé rattaché. Une distribution de zéro
 n'est pas une mesure, et un « 0 point, 0 compte » se lit comme une mesure : c'est
@@ -183,7 +181,7 @@ def _vus_recent(connection: sqlite3.Connection, jours: int) -> int:
     """Combien de couples ont un relevé dans la fenêtre.
 
     Une requête, pas un `COUNT(*)` par couple : la question est posée sur des
-    milliers de lignes, et `docs/regles.md` §4 refuse le parcours complet quand la
+    milliers de lignes, et le parcours complet est refusé quand la
     question est une seule.
     """
     return int(

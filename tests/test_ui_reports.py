@@ -4,7 +4,7 @@ Chacun de ces tests porte sur un constat fait **à l'écran**, par quelqu'un
 qui utilisait le site. Aucun n'aurait pu être trouvé par la relecture du
 code : les cinq pages répondaient 200, aucun lien n'était mort, et la suite
 était verte. C'est la démonstration que « la suite passe » ne dit rien de
-l'interface — voir `docs/regles.md` § 3.
+l'interface : seule une page rendue le montre.
 
 Chaque test dit dans son docstring ce qui n'allait pas, pour qu'on ne puisse
 pas défaire la correction sans lire pourquoi.
@@ -277,7 +277,7 @@ def test_le_client_id_ne_peut_pas_s_echapper_de_la_page_d_un_releve(tmp_path):
     Il part dans une URL — donc dans un attribut `href` de la page publique
     — et il revient dans l'URL de la fiche. Un `client_id` contenant une
     double quote fermerait l'attribut et injecterait du HTML sur `/comptages`,
-    la page la plus consultée. Règle 1 de `docs/regles.md`, sans exception
+    la page la plus consultée. Toute donnée client est échappée, sans exception
     pour « un champ qui n'a pas de nom lisible ».
 
     Le test vérifie l'attribut, pas la page entière : la fiche rend un lien
@@ -453,7 +453,7 @@ def test_sans_compte_le_champ_pseudo_reste_vide(tmp_path):
 def test_le_pseudo_du_compte_ne_peut_pas_casser_la_page_de_saisie(tmp_path):
     """Un pseudo est une donnée de la base, et il part dans un attribut HTML.
 
-    Règle 1 de `docs/regles.md` : une double quote dans le pseudo fermerait
+    Toute donnée client est échappée : une double quote dans le pseudo fermerait
     l'attribut `value` et injecterait du HTML sur **la page la plus visitée
     du site**, celle de la saisie. Le pseudo est échappé avant d'être mis
     dans la page.
