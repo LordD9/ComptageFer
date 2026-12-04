@@ -1252,7 +1252,7 @@ def page_avec_pseudo(pseudo: str) -> str:
     du comptage unique, qui porte donc la valeur.
 
     La valeur est **échappée** : elle vient de la base, donc d'une donnée,
-    et `docs/regles.md` § 1 est sans exception sur ce point. Un pseudo
+    et toute donnée client est échappée, sans exception. Un pseudo
     contenant une double quote fermerait l'attribut et injecterait du HTML
     sur la page de comptage, qui est la page la plus visitée du site.
 

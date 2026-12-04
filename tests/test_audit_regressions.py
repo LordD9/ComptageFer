@@ -3,8 +3,6 @@
 Ces tests ne visent pas une fonctionnalité : ils visent un bug qui a été trouvé,
 exécuté, et corrigé. Chacun dit ce qui n'allait pas, pour que la correction ne
 puisse pas être annulée sans que quelqu'un lise pourquoi.
-
-Le rapport qui les motive est dans `docs/audit-2026-09.md`.
 """
 
 import sqlite3
@@ -507,7 +505,7 @@ def test_un_doublon_annonce_comme_ecrit_une_fois_de_trop(tmp_path):
 
     Le code casse renvoyait `stored: false` sur le doublon **et** ecrivait la
     ligne : la reponse disait « rien ecrit » pendant que la donnee partait. C'est
-    la faute que la regle 2 de `docs/regles.md` interdit, et elle est invisible
+    la faute que qu'une reponse qui perd une donnee ne doit jamais commettre, et elle est invisible
     au test qui ne regarde que le code de retour.
     """
     client = TestClient(create_app(tmp_path))

@@ -6,8 +6,7 @@ trois filtres sont des paramètres d'URL — `?depuis=&jusqu=&mode=&ligne=`
 se met en signet et se teste, et il n'y a pas de JavaScript dans une page
 dont le JavaScript n'est jamais exécuté par la suite de tests.
 
-Les décisions structurantes sont dans `docs/projet.md`, qui les explique
-avec leurs raisons. Les trois qui dictent la forme du code :
+Trois décisions dictent la forme du code :
 
 **Les filtres sont faits en SQL, en une requête.** Pas en Python après
 avoir tout chargé : à 5 000 relevés, la page `/comptages` doit pouvoir

@@ -2,10 +2,6 @@
 
 Outil collaboratif de comptage de la fréquentation des TER en France.
 
-Le besoin, l'architecture et le plan de développement sont dans [docs/projet.md](docs/projet.md).
-Pour proposer un changement : [CONTRIBUTING.md](CONTRIBUTING.md). Pour ce qu'un
-changement doit respecter : [docs/regles.md](docs/regles.md).
-
 Licence du code : GPL-3.0. Les comptages publiés sont en Licence Ouverte 2.0.
 
 Les données entrées ne sont pas toutes sous la même licence, et la confusion
@@ -218,9 +214,6 @@ Une session dure 30 jours ; dix sessions simultanées par compte au maximum,
 puis la plus ancienne est fermée. Reconnexion ou nouveau compte dans le même
 navigateur révoque son ancienne session. Garder le secret dans un gestionnaire
 de mots de passe : sans lui ni session, il n'y a pas de récupération.
-
-L'[audit de sécurité et l'étude passkeys](docs/securite-comptes.md) détaillent
-les garanties, les limites et le coût d'un remplacement du secret par WebAuthn.
 
 ## Publier les comptages sur data.gouv.fr
 

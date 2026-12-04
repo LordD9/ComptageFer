@@ -384,8 +384,7 @@ def create_app(
 
         Le pseudo vient de `compte_de_session`, qui lit la base : le cookie
         est `httpOnly`, donc la page ne peut pas le lire, et un jeton signé
-        par la page serait un jeton qu'une injection lit (voir
-        `docs/regles.md` § 1). Sans session, la page est rendue telle
+        par la page serait un jeton qu'une injection lit. Sans session, la page est rendue telle
         quelle — c'est le cas le plus fréquent et il ne doit coûter aucune
         lecture en base.
         """
@@ -598,7 +597,7 @@ def create_app(
         La page est indexable et partageable : son URL est la clé
         `(client_id, kind)`, les deux colonnes de la clé primaire. Le
         `client_id` vient du navigateur, donc il est échappé comme n'importe
-        quelle donnée client — règle 1 de `docs/regles.md`.
+        quelle donnée client (voir `tests/test_regles.py`).
         """
         return _releve_page(database, client_id, kind, stops_database=stops_database)
 
@@ -848,8 +847,8 @@ def create_app(
             # Une base verrouillée rendait un 500 nu : la page publique du
             # classement disparaissait, sans explication, et le visiteur ne
             # pouvait pas distinguer « le site est cassé » de « il n'y a
-            # personne ». C'est la règle 2 de `docs/regles.md` appliquée à une
-            # lecture : elle ne dit pas « personne » — ce serait un mensonge —
+            # personne ». Une réponse qui perd une donnée ne doit pas être silencieuse, et
+            # cela vaut pour une lecture : elle ne dit pas « personne » — ce serait un mensonge —
             # elle dit qu'elle n'a pas pu lire.
             #
             # `/compte` et `/api/sessions` traitent déjà `DatabaseError` de la
@@ -2827,8 +2826,8 @@ def _saisie_par_cle(database: Path, client_id: str, kind: str) -> dict | None:
     `kind` afficherait un serpent sous l'identité d'un comptage unique — ou
     l'inverse, selon la ligne que SQLite rend en premier.
 
-    Les deux paramètres viennent de l'URL, donc ils sont des données client
-    au sens de `docs/regles.md` § 1 : ils sont liés en paramètres, jamais
+    Les deux paramètres viennent de l'URL, donc ils sont des données client :
+    ils sont liés en paramètres, jamais
     concaténés dans la chaîne SQL. La ligne du `SELECT` est reprise de
     `_COLONNES_SAISIE` pour que la page détail ne puisse pas afficher un
     champ de moins que la liste — c'est le même motif que `_ligne_saisie`.
