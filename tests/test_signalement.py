@@ -287,7 +287,7 @@ def test_un_releve_appartient_a_un_seul_compte_donc_un_seul_peut_le_signaler(tmp
     par relevé.
     """
     base = tmp_path / "app.db"
-    client = _client(tmp_path)
+    _client(tmp_path)
     premier = creer_compte(base, "romain")[0]
     jeton_romain, _ = ouvrir_session(base, premier)
 
@@ -408,7 +408,6 @@ def test_admin_voit_le_signalement_avec_le_releve_quil_concerne(tmp_path):
     Un signalement sans le relevé qu'il conteste n'est pas modérable : l'admin
     ne peut pas juger « ce relevé n'est pas le mien » sans savoir lequel.
     """
-    base = tmp_path / "app.db"
     client = _client(tmp_path, admin_token="secret-admin")
     client.cookies.set(COOKIE_COMPTE, _session(tmp_path))
     client.post(
@@ -443,7 +442,6 @@ def test_admin_voit_un_signalement_dont_le_releve_a_disparu(tmp_path):
     fait disparaître de l'écran, donc de la file de travail — le pire endroit
     pour perdre un signalement.
     """
-    base = tmp_path / "app.db"
     client = _client(tmp_path, admin_token="secret-admin")
     client.cookies.set(COOKIE_COMPTE, _session(tmp_path))
     client.post(
@@ -499,7 +497,7 @@ def test_la_table_signalement_ne_stocke_que_ce_qui_est_dit(tmp_path):
     pour être remplie plus tard est une colonne qui se remplira. Le signalement
     doit pouvoir dire qui signale quoi et quand — et rien d'autre.
     """
-    client = _client(tmp_path)
+    _client(tmp_path)
     with sqlite3.connect(tmp_path / "app.db") as connection:
         colonnes = {
             row[1]: row[2] for row in connection.execute("PRAGMA table_info(signalement)")

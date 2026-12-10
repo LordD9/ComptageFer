@@ -3,8 +3,6 @@
 Ces tests ne visent pas une fonctionnalité : ils visent un bug qui a été trouvé,
 exécuté, et corrigé. Chacun dit ce qui n'allait pas, pour que la correction ne
 puisse pas être annulée sans que quelqu'un lise pourquoi.
-
-Le rapport qui les motive est dans `docs/audit-2026-09.md`.
 """
 
 import sqlite3
@@ -507,7 +505,7 @@ def test_un_doublon_annonce_comme_ecrit_une_fois_de_trop(tmp_path):
 
     Le code casse renvoyait `stored: false` sur le doublon **et** ecrivait la
     ligne : la reponse disait « rien ecrit » pendant que la donnee partait. C'est
-    la faute que la regle 2 de `docs/regles.md` interdit, et elle est invisible
+    la faute que qu'une reponse qui perd une donnee ne doit jamais commettre, et elle est invisible
     au test qui ne regarde que le code de retour.
     """
     client = TestClient(create_app(tmp_path))
@@ -657,3 +655,24 @@ def test_le_classement_vide_reste_son_etat_a_lui(tmp_path):
     assert reponse.status_code == 200
     assert "Personne n" in reponse.text
     assert "pas pu" not in reponse.text
+
+
+def test_deux_envois_simultanes_du_meme_comptage_ne_font_pas_de_500(tmp_path):
+    """Le vidage de la file hors ligne peut envoyer deux fois le même payload.
+
+    Au retour du réseau, l'événement `online` et le vidage du chargement
+    partaient ensemble. Les deux requêtes passaient le `SELECT` d'idempotence
+    avant que l'une écrive ; la seconde butait sur la clé primaire, levait
+    `IntegrityError`, donc un 500, et le navigateur gardait en file un comptage
+    déjà écrit. Le doublon doit se dire `stored: false`, jamais en 500.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    client = TestClient(create_app(tmp_path), raise_server_exceptions=False)
+    base, _ = _corps()
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        reponses = list(pool.map(lambda _: client.post("/api/sessions", json=base), range(8)))
+
+    assert {r.status_code for r in reponses} == {200}, [r.status_code for r in reponses]
+    assert sum(r.json()["stored"] for r in reponses) == 1
+    assert _lignes_de("X", tmp_path / "app.db") == {"count": 1}

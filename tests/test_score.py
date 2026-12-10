@@ -1,8 +1,7 @@
 """Le score, et la mesure qui doit décider de ses coefficients.
 
-Le plan (`docs/projet.md`, phase 9, vague 3) donne six propriétés vérifiables,
-et ce fichier les vérifie une par une. Elles sont écrites ici dans l'ordre où le
-plan les range, parce que cet ordre *est* la hiérarchie du score : si deux
+Le score a six propriétés vérifiables, et ce fichier les vérifie une par une.
+Elles sont écrites ici dans l'ordre de leur hiérarchie, parce que cet ordre *est* la hiérarchie du score : si deux
 d'entre elles se contredisent, c'est la formule qui est mal écrite, pas le test.
 
 La propriété 1 est celle qui casse le plus vite et le plus silencieusement : un

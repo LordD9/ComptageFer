@@ -30,9 +30,7 @@ seule façon de vérifier que le cookie est posé et lu comme le veut le
 navigateur, et qu'un `303` arrive à destination.
 """
 
-import json
 import sqlite3
-import urllib.request
 
 from comptagefer.compte import COOKIE_COMPTE, LONGUEUR_SECRET
 
@@ -295,7 +293,7 @@ def test_le_script_de_copie_ne_renvoie_pas_une_erreur(page, site):
     `onclick` n'est simplement jamais posé. Cette assertion lit la liste des
     erreurs du navigateur, et c'est elle qui couvre cet angle mort.
     """
-    secret = _creer(page, site)
+    _creer(page, site)
 
     assert _console_errors(page) == [], f"erreur JS sur la page du secret : {_console_errors(page)}"
     # `onclick` posé et non nul : c'est la preuve directe que le script a tourné
@@ -405,7 +403,7 @@ def test_le_signalement_se_pose_par_un_clic_et_dit_quil_est_deja_signale(page, s
     Un formulaire qui revient sans changement visible laisse croire que l'action
     n'a rien fait, et la personne signale deux fois.
     """
-    secret = _creer(page, site)
+    _creer(page, site)
     _historique(page, site)
 
     # Un relevé rattaché, écrit avec le cookie de session.
@@ -434,7 +432,7 @@ def test_le_signalement_ne_casse_pas_le_parcours(page, site):
     est toujours sur l'historique, et pas seulement que le mot « signalé » est
     écrit.
     """
-    secret = _creer(page, site)
+    _creer(page, site)
     _historique(page, site)
     _relever_rattache(site, page)
     _historique(page, site)
@@ -461,7 +459,7 @@ def test_le_classement_affiche_les_points_et_le_denie(page, site):
     laisse lire sur un téléphone — le viewport de la fixture est celui d'un iPhone,
     donc une carte qui déborde horizontalement se verrait ici.
     """
-    secret = _creer(page, site)
+    _creer(page, site)
     _historique(page, site)
     _relever_rattache(site, page)
 

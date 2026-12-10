@@ -17,14 +17,14 @@ import io
 import sqlite3
 import zipfile
 from datetime import datetime, timedelta
-from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pytest
 
 import comptagefer.app as app_module
 from comptagefer.app import TRANSILIEN_URL, _timetable_has_transilien, ensure_referential
-from comptagefer.timetable import TRANSILIEN, kind_of
+from comptagefer.offer import import_stop_names
+from comptagefer.timetable import TRANSILIEN, find_line, import_timetable, kind_of, listed_trips
 
 PARIS = ZoneInfo("Europe/Paris")
 
@@ -140,8 +140,8 @@ def test_the_two_sets_share_no_key(tmp_path, gtfs):
     assert f"{TRANSILIEN}abc" in trips, "le francilien a écrasé le national, ou n'est pas là"
 
 
-def test_a_line_page_exists_for_a_francilien_route(tmp_path, gtfs):
-    """Le but de la PR : le RER A a une page de ligne, avec ses comptages."""
+def test_the_timetable_keeps_the_francilien_route_names(tmp_path, gtfs):
+    """Le RER A reste rattaché à son nom GTFS pour le filtre des comptages."""
     ensure_referential(tmp_path)
     with sqlite3.connect(tmp_path / "timetable.db") as connection:
         ligne = connection.execute(
@@ -194,9 +194,10 @@ def test_the_second_call_does_not_fetch_anything(tmp_path, gtfs):
     chaque démarrage de conteneur, et un airain de 130 Mo sur la carte SD.
     """
     ensure_referential(tmp_path)
-    assert len(gtfs) == 2, f"un premier import doit demander les deux archives, pas {gtfs}"
+    # Les deux archives, plus la table UIC du temps réel francilien.
+    assert len(gtfs) == 3, f"un premier import doit demander les deux archives et la table UIC, pas {gtfs}"
     ensure_referential(tmp_path)
-    assert len(gtfs) == 2, f"le deuxième appel a retéléchargé : {gtfs}"
+    assert len(gtfs) == 3, f"le deuxième appel a retéléchargé : {gtfs}"
 
 
 def test_the_francilien_stops_reach_the_stop_database(tmp_path, gtfs):
@@ -273,7 +274,9 @@ def test_the_train_page_says_the_francilien_has_no_realtime(tmp_path):
     assert "programmé" in accueil, "la page ne dit plus ce qu'est un état « programmé »"
 
     methode = client.get("/methode").text
-    assert "pas de flux temps réel" in methode, "/methode ne dit pas que le francilien n'a pas de temps réel"
+    assert "SIRI" in methode and "numéro du train" in methode, (
+        "/methode ne dit pas d'où vient le temps réel francilien"
+    )
     assert "Transilien" in methode, "/methode ne dit pas d'où viennent les horaires franciliens"
 
 
@@ -316,6 +319,135 @@ def test_the_stop_window_keeps_both_families(tmp_path, gtfs):
     ids = [item["trip_id"] for item in trips]
     assert f"{TRANSILIEN}abc" in ids, f"le trip francilien ne sort pas de la fenêtre : {ids}"
     kinds = {item["trip_id"]: item["kind"] for item in trips}
-    assert kinds[f"{TRANSILIEN}abc"] == "Transilien", (
+    assert kinds[f"{TRANSILIEN}abc"] == "RER A", (
         f"le francilien est classé « {kinds[f'{TRANSILIEN}abc']} » dans la liste des trains"
     )
+
+
+def test_les_rer_b_et_d_sont_visibles_en_mode_normal_sans_base_rt(tmp_path):
+    """Le parcours normal liste le statique avec état RT inconnu si la base manque."""
+    depart = datetime.now(PARIS).replace(hour=8, minute=0, second=0, microsecond=0) - timedelta(
+        days=1
+    )
+    rer_b = "IDFM:TN:SNCF:rer-b-fixture"
+    rer_d = "IDFM:TN:SNCF:rer-d-fixture"
+    gare_du_nord = "IDFM:monomodalStopPlace:462394"
+    chatelet_les_halles = "IDFM:monomodalStopPlace:45102"
+
+    stops = tmp_path / "stops.txt"
+    stops.write_text(
+        _csv(
+            ["stop_id", "stop_name", "stop_lat", "stop_lon", "location_type", "parent_station"],
+            ["IDFM:71410", "Gare du Nord", "48.88095669783061", "2.355687439691836", "1", ""],
+            [gare_du_nord, "Gare du Nord", "48.88230685842714", "2.356693437528564", "0", "IDFM:71410"],
+            ["StopArea:OCE87271007", "Paris Gare du Nord", "48.880136", "2.354851", "1", ""],
+            [
+                "StopPoint:OCETrain-87271007",
+                "Paris Gare du Nord",
+                "48.880136",
+                "2.354851",
+                "0",
+                "StopArea:OCE87271007",
+            ],
+            ["IDFM:474151", "Châtelet - Les Halles", "48.86174503191322", "2.34697651043533", "1", ""],
+            [chatelet_les_halles, "Châtelet - Les Halles", "48.86174503191322", "2.34697651043533", "0", "IDFM:474151"],
+            ["IDFM:71264", "Châtelet", "48.85835374843885", "2.348491031653374", "1", ""],
+            ["IDFM:22364", "Châtelet", "48.85693592038867", "2.3482429871100323", "0", "IDFM:71264"],
+        ),
+        encoding="utf-8",
+    )
+    import_stop_names(tmp_path / "stops.db", stops)
+
+    trips = tmp_path / "trips.txt"
+    trips.write_text(
+        _csv(
+            ["trip_id", "service_id", "route_id"],
+            [rer_b, "SERVICE_B", "IDFM:C01743"],
+            [rer_d, "SERVICE_D", "IDFM:C01728"],
+        ),
+        encoding="utf-8",
+    )
+    stop_times = tmp_path / "stop_times.txt"
+    depart_d = depart + timedelta(minutes=15)
+    stop_times.write_text(
+        _csv(
+            ["trip_id", "stop_id", "departure_time", "arrival_time"],
+            [rer_b, gare_du_nord, depart.strftime("%H:%M:%S"), depart.strftime("%H:%M:%S")],
+            [
+                rer_b,
+                chatelet_les_halles,
+                (depart + timedelta(minutes=12)).strftime("%H:%M:%S"),
+                (depart + timedelta(minutes=12)).strftime("%H:%M:%S"),
+            ],
+            [rer_d, gare_du_nord, depart_d.strftime("%H:%M:%S"), depart_d.strftime("%H:%M:%S")],
+            [
+                rer_d,
+                chatelet_les_halles,
+                (depart_d + timedelta(minutes=12)).strftime("%H:%M:%S"),
+                (depart_d + timedelta(minutes=12)).strftime("%H:%M:%S"),
+            ],
+        ),
+        encoding="utf-8",
+    )
+    dates = tmp_path / "calendar_dates.txt"
+    dates.write_text(
+        _csv(
+            ["service_id", "date", "exception_type"],
+            ["SERVICE_B", depart.strftime("%Y%m%d"), "1"],
+            ["SERVICE_D", depart.strftime("%Y%m%d"), "1"],
+        ),
+        encoding="utf-8",
+    )
+    routes = tmp_path / "routes.txt"
+    routes.write_text(
+        _csv(
+            ["route_id", "route_short_name", "route_long_name", "route_type"],
+            ["IDFM:C01743", "B", "B", "2"],
+            ["IDFM:C01728", "D", "D", "2"],
+        ),
+        encoding="utf-8",
+    )
+    timetable = tmp_path / "timetable.db"
+    import_timetable(timetable, trips, stop_times, dates, routes)
+
+    rt = tmp_path / "rt.db"
+    assert not rt.exists()
+    found = listed_trips(
+        timetable,
+        rt,
+        "StopArea:OCE87271007",
+        "IDFM:474151",
+        depart,
+        stops_database=tmp_path / "stops.db",
+    )
+
+    assert {item["trip_id"] for item in found} == {rer_b, rer_d}
+    assert all(item["status"] is None and item["delay_seconds"] is None for item in found)
+    assert not rt.exists()
+    ligne_b = find_line(timetable, "IDFM:C01743")
+    ligne_d = find_line(timetable, "IDFM:C01728")
+    assert ligne_b is not None and ligne_b["mode"] == "train"
+    assert ligne_d is not None and ligne_d["mode"] == "train"
+
+
+def test_historique_ne_lit_jamais_le_temps_reel(tmp_path, gtfs, monkeypatch):
+    from comptagefer import timetable as timetable_module
+
+    ensure_referential(tmp_path)
+    maintenant = datetime.now(PARIS).replace(minute=0, second=0, microsecond=0)
+
+    def interdit(*_args, **_kwargs):
+        pytest.fail("le mode historique ne doit pas lire la base temps réel")
+
+    monkeypatch.setattr(timetable_module, "_realtime", interdit)
+    found = listed_trips(
+        tmp_path / "timetable.db",
+        tmp_path / "rt.db",
+        "IDFM:monomodalStopPlace:1",
+        "IDFM:monomodalStopPlace:2",
+        maintenant,
+        stops_database=tmp_path / "stops.db",
+        historical=True,
+    )
+
+    assert f"{TRANSILIEN}abc" in {item["trip_id"] for item in found}

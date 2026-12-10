@@ -344,7 +344,7 @@ def test_aucune_adresse_email_dans_la_base(tmp_path):
     lit le schéma de `compte` et échoue sur le premier nom qui ressemble à une
     adresse.
     """
-    client = _client(tmp_path)
+    _client(tmp_path)
     creer_compte(tmp_path / "app.db", "romain")
 
     with sqlite3.connect(tmp_path / "app.db") as connection:

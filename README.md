@@ -2,10 +2,6 @@
 
 Outil collaboratif de comptage de la fréquentation des TER en France.
 
-Le besoin, l'architecture et le plan de développement sont dans [docs/projet.md](docs/projet.md).
-Pour proposer un changement : [CONTRIBUTING.md](CONTRIBUTING.md). Pour ce qu'un
-changement doit respecter : [docs/regles.md](docs/regles.md).
-
 Licence du code : GPL-3.0. Les comptages publiés sont en Licence Ouverte 2.0.
 
 Les données entrées ne sont pas toutes sous la même licence, et la confusion
@@ -25,7 +21,7 @@ docker compose up -d
 
 Chaque lancement reprend `ghcr.io/lordd9/comptagefer:latest`. L'image est publiée à chaque mise à jour de `main`, pour amd64 et arm64. Pas de build local.
 
-L'application répond sur http://localhost:8000/. Après le train, on choisit un seul compte ou un serpent de charge. Les comptages se lisent sur http://localhost:8000/comptages, leur tracé sur http://localhost:8000/carte, une ligne ou une gare sur http://localhost:8000/rechercher, la méthode sur http://localhost:8000/methode, et le CSV sur http://localhost:8000/api/export.csv. Le cache temps réel est sur http://localhost:8000/api/rt. Les bases restent dans `./data` après un redémarrage. Au premier lancement, le conteneur charge le GTFS national, pas seulement les noms de gares.
+L'application répond sur http://localhost:8000/. Après le train, on choisit un seul compte ou un serpent de charge. Les comptages se lisent et se filtrent sur http://localhost:8000/comptages, leur tracé sur http://localhost:8000/carte, la méthode sur http://localhost:8000/methode, et le CSV sur http://localhost:8000/api/export.csv. Le cache temps réel est sur http://localhost:8000/api/rt. Les bases restent dans `./data` après un redémarrage. Au premier lancement, le conteneur charge le GTFS national, pas seulement les noms de gares.
 
 La fenêtre d'admin est sur http://localhost:8000/admin. Elle s'ouvre avec `ADMIN_TOKEN`. Ce jeton n'est pas dans l'image.
 
@@ -218,9 +214,6 @@ Une session dure 30 jours ; dix sessions simultanées par compte au maximum,
 puis la plus ancienne est fermée. Reconnexion ou nouveau compte dans le même
 navigateur révoque son ancienne session. Garder le secret dans un gestionnaire
 de mots de passe : sans lui ni session, il n'y a pas de récupération.
-
-L'[audit de sécurité et l'étude passkeys](docs/securite-comptes.md) détaillent
-les garanties, les limites et le coût d'un remplacement du secret par WebAuthn.
 
 ## Publier les comptages sur data.gouv.fr
 

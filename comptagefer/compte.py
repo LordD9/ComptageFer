@@ -499,7 +499,7 @@ def deja_signales(database: Path, identifiant: str) -> set[tuple[str, str]]:
     """Les `(client_id, kind)` déjà signalés par ce compte, en une lecture.
 
     La page `/compte` affiche jusqu'à 200 relevés. Les prendre un par un serait
-    200 requêtes pour une page — le N+1 que `docs/regles.md` §4 interdit. Le
+    200 requêtes pour une page — un N+1. Le
     tableau complet tient en mémoire quelques kilooctets même avec des milliers
     de signalements, donc il est ramené d'un coup et indexé par le couple.
 

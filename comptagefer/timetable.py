@@ -25,13 +25,38 @@ KINDS = {
 TRANSILIEN = "IDFM:TN:SNCF:"
 
 
-def kind_of(trip_id: str) -> str:
+RER = {"A", "B", "C", "D", "E"}
+
+
+def kind_of(trip_id: str, route: dict | None = None) -> str:
     if trip_id.startswith(TRANSILIEN):
-        return "Transilien"
+        return _kind_francilien(route)
     marker = ""
     if "_F:" in trip_id or "_R:" in trip_id:
         marker = trip_id.split(":", 2)[1]
     return KINDS.get(marker, marker or "Train")
+
+
+def _kind_francilien(route: dict | None) -> str:
+    """RER, Transilien, TER ou car, lu sur la ligne du trip.
+
+    Le `trip_id` francilien ne dit rien du service : `IDFM:TN:SNCF:<uuid>` vaut
+    pour un RER B comme pour un TER Normandie. La ligne le dit. Le GTFS
+    transilien porte 38 routes : A à E sont les RER, « TER » les TER qui
+    entrent en Île-de-France, `route_type` 3 les cars de remplacement, et les
+    autres lettres (H, J, K, L, N, P, R, U, V) les lignes Transilien. La lettre
+    reste dans le libellé : « RER B » se compte et se cherche, « RER » seul non.
+    """
+    if not route:
+        return "Transilien"
+    court = (route.get("route_short_name") or "").strip()
+    if (route.get("route_type") or "").strip() == "3":
+        return "Car"
+    if court == "TER":
+        return "TER"
+    if court in RER:
+        return f"RER {court}"
+    return f"Transilien {court}" if court else "Transilien"
 
 
 def etat_of(status: str | None, delay_seconds: int | None) -> str:
@@ -79,6 +104,7 @@ def import_timetable(
     times_file: Path,
     dates_file: Path,
     routes_file: Path | None = None,
+    calendar_file: Path | None = None,
 ) -> int:
     database.parent.mkdir(parents=True, exist_ok=True)
     stored = 0
@@ -115,6 +141,13 @@ def import_timetable(
             """
         )
         connection.execute("CREATE INDEX IF NOT EXISTS trip_ligne_ligne ON trip_ligne(route_id)")
+        # Le numéro commercial du train (`trip_short_name`). C'est la seule clé
+        # que le SIRI SNCF partage avec le GTFS francilien : sans elle, aucun
+        # retard de RER ne se rattache à un trip.
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS numero_train (trip_id TEXT PRIMARY KEY, numero TEXT NOT NULL)"
+        )
+        connection.execute("CREATE INDEX IF NOT EXISTS numero_train_numero ON numero_train(numero)")
         connection.execute(
             """
             CREATE TABLE IF NOT EXISTS passage (
@@ -137,11 +170,30 @@ def import_timetable(
             )
             """
         )
+        routes = {}
+        if routes_file is not None and Path(routes_file).exists():
+            routes = {
+                row["route_id"]: row
+                for row in csv.DictReader(_opened(routes_file))
+                if row.get("route_id")
+            }
+        connection.executemany(
+            "INSERT OR REPLACE INTO numero_train (trip_id, numero) VALUES (?, ?)",
+            (
+                (row["trip_id"], row["trip_short_name"].strip())
+                for row in csv.DictReader(_opened(trips_file))
+                if row.get("trip_id") and (row.get("trip_short_name") or "").strip()
+            ),
+        )
         with trips_file.open(newline="") as handle:
             connection.executemany(
                 "INSERT OR REPLACE INTO circulation (trip_id, service_id, kind) VALUES (?, ?, ?)",
                 (
-                    (row["trip_id"], row["service_id"], kind_of(row["trip_id"]))
+                    (
+                        row["trip_id"],
+                        row["service_id"],
+                        kind_of(row["trip_id"], routes.get(row.get("route_id") or "")),
+                    )
                     for row in csv.DictReader(handle)
                 ),
             )
@@ -184,16 +236,63 @@ def import_timetable(
                     "INSERT OR REPLACE INTO passage (trip_id, stop_id, depart_sec) VALUES (?, ?, ?)",
                     passages,
                 )
-        with dates_file.open(newline="") as handle:
+        if calendar_file is not None and Path(calendar_file).exists():
             connection.executemany(
                 "INSERT OR REPLACE INTO service_day (service_id, day) VALUES (?, ?)",
                 (
-                    (row["service_id"], f"{row['date'][:4]}-{row['date'][4:6]}-{row['date'][6:8]}")
-                    for row in csv.DictReader(handle)
-                    if row.get("exception_type") in {None, "", "1"}
+                    (row["service_id"], day)
+                    for row in csv.DictReader(_opened(calendar_file))
+                    for day in _calendar_days(row)
                 ),
             )
+        retraits = []
+        with dates_file.open(newline="") as handle:
+            ajouts = []
+            for row in csv.DictReader(handle):
+                day = f"{row['date'][:4]}-{row['date'][4:6]}-{row['date'][6:8]}"
+                if row.get("exception_type") in {None, "", "1"}:
+                    ajouts.append((row["service_id"], day))
+                elif row.get("exception_type") == "2":
+                    retraits.append((row["service_id"], day))
+            connection.executemany(
+                "INSERT OR REPLACE INTO service_day (service_id, day) VALUES (?, ?)", ajouts
+            )
+        # Le retrait passe après `calendar.txt` : une exception 2 annule un jour
+        # que la semaine type avait ouvert (un férié). Le national n'en a pas,
+        # il ne publie que des ajouts ; le francilien, oui.
+        connection.executemany(
+            "DELETE FROM service_day WHERE service_id = ? AND day = ?", retraits
+        )
     return stored
+
+
+JOURS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+
+
+def _calendar_days(row: dict) -> list[str]:
+    """Les jours qu'ouvre une ligne de `calendar.txt`, au format `AAAA-MM-JJ`.
+
+    Le GTFS national ne publie que `calendar_dates.txt`. Le francilien fait
+    l'inverse : 41 471 trips sur 45 515 n'ont leurs jours que dans la semaine
+    type de `calendar.txt`. Sans elle, un RER ne circulait que les rares jours
+    ajoutés par exception — Gare du Nord → Châtelet donnait 59 trains un jour
+    et 0 les suivants.
+    """
+    try:
+        start = datetime.strptime(row["start_date"], "%Y%m%d").date()
+        end = datetime.strptime(row["end_date"], "%Y%m%d").date()
+    except (KeyError, ValueError):
+        return []
+    ouverts = {index for index, jour in enumerate(JOURS) if (row.get(jour) or "").strip() == "1"}
+    if not ouverts:
+        return []
+    days = []
+    day = start
+    while day <= end:
+        if day.weekday() in ouverts:
+            days.append(day.isoformat())
+        day += timedelta(days=1)
+    return days
 
 
 def listed_trips(
@@ -205,10 +304,15 @@ def listed_trips(
     window: timedelta = timedelta(hours=2),
     neighbor_window: timedelta = timedelta(hours=12),
     stops_database: Path | None = None,
+    historical: bool = False,
 ) -> list[dict]:
     local = at.astimezone(PARIS)
     wider = _pairs(database, origin_stop_id, destination_stop_id, local, neighbor_window, stops_database)
-    realtime_rows = _realtime(realtime, [item["trip_id"] for item in wider], origin_stop_id, stops_database)
+    realtime_rows = (
+        {}
+        if historical
+        else _realtime(realtime, [item["trip_id"] for item in wider], origin_stop_id, stops_database)
+    )
     annotated = []
     for item in wider:
         status, delay = realtime_rows.get(item["trip_id"], (None, None))
@@ -232,6 +336,8 @@ def listed_trips(
     shown = [item for item in annotated if start <= item["departure"] <= end]
     for item in shown:
         item.pop("departure", None)
+        if not historical:
+            item.pop("service_date", None)
     return shown
 
 
@@ -241,6 +347,8 @@ def _pairs(database, origin_stop_id, destination_stop_id, local, window, stops_d
     start = local - window
     end = local + window
     days = {(start.date()).isoformat(), local.date().isoformat(), end.date().isoformat()}
+    # Un départ GTFS à 25:00 appartient au service de la veille.
+    days.add((start.date() - timedelta(days=1)).isoformat())
     origin_marks = ",".join("?" for _ in origins)
     destination_marks = ",".join("?" for _ in destinations)
     day_marks = ",".join("?" for _ in days)
@@ -266,47 +374,8 @@ def _pairs(database, origin_stop_id, destination_stop_id, local, window, stops_d
         midnight = datetime.fromisoformat(day).replace(tzinfo=PARIS)
         departure = midnight + timedelta(seconds=origin_sec)
         if start <= departure <= end:
-            found.append({"trip_id": trip_id, "kind": kind, "departure": departure})
+            found.append({"trip_id": trip_id, "kind": kind, "departure": departure, "service_date": day})
     return found
-
-
-def search_lines(database: Path, query: str, limit: int = 12) -> list[dict]:
-    """Les lignes dont le nom court ou le nom long contient la recherche.
-
-    « Lyon » trouve donc C13 et aussi « Saint-Étienne - Roanne » si elle passe
-    par Lyon, parce que le nom long est le deuxième nom qu'un voyageur connaît.
-    """
-    needle = query.strip()
-    if len(needle) < 2:
-        return []
-    escaped = needle.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-    motif = f"%{escaped}%"
-    if not Path(database).exists() or not _has_lines(database):
-        return []
-    with sqlite3.connect(database) as connection:
-        rows = connection.execute(
-            """
-            SELECT route_id, nom_court, nom_long, mode FROM ligne
-            WHERE nom_court LIKE ? ESCAPE '\\' OR (nom_long IS NOT NULL AND nom_long LIKE ? ESCAPE '\\')
-            ORDER BY
-                CASE WHEN lower(nom_court) = lower(?) THEN 0
-                     WHEN lower(nom_court) LIKE lower(?) || '%' ESCAPE '\\' THEN 1
-                     ELSE 2 END,
-                nom_court
-            LIMIT ?
-            """,
-            (motif, motif, needle, escaped + "%", limit),
-        ).fetchall()
-    return [
-        {
-            "route_id": route_id,
-            "nom_court": nom_court,
-            "nom_long": nom_long,
-            "mode": mode,
-            "titre": _titre(nom_court, nom_long),
-        }
-        for route_id, nom_court, nom_long, mode in rows
-    ]
 
 
 def find_line(database: Path, route_id: str) -> dict | None:
@@ -325,39 +394,6 @@ def find_line(database: Path, route_id: str) -> dict | None:
         "mode": row[3],
         "titre": _titre(row[1], row[2]),
     }
-
-
-def line_stops(database: Path, route_id: str, stops_database: Path | None) -> list[dict]:
-    """Les arrêts de la ligne, dans l'ordre d'un de ses trips.
-
-    On prend le premier trip comme ordre de référence : l'ordre des arrêts est
-    le même sur toute la ligne, et le GTFS national ne donne pas de séquence
-    globale. Les arrêts sont ramenés à leur gare, sinon la page afficherait
-    « Lyon Part-Dieu voie A » deux fois.
-    """
-    if not Path(database).exists() or not _has_lines(database):
-        return []
-    with sqlite3.connect(database) as connection:
-        trip_id = connection.execute(
-            "SELECT trip_id FROM trip_ligne WHERE route_id = ? ORDER BY trip_id LIMIT 1",
-            (route_id,),
-        ).fetchone()
-        if trip_id is None:
-            return []
-        rows = connection.execute(
-            "SELECT stop_id FROM passage WHERE trip_id = ? ORDER BY depart_sec",
-            (trip_id[0],),
-        ).fetchall()
-    names = _station_names(stops_database)
-    found = []
-    seen = set()
-    for (stop_id,) in rows:
-        name, key = names.get(stop_id, (stop_id, stop_id))
-        if key in seen:
-            continue
-        seen.add(key)
-        found.append({"stop_id": key, "name": name})
-    return found
 
 
 def _has_lines(database: Path) -> bool:

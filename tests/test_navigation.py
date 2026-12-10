@@ -53,6 +53,14 @@ def test_chaque_lien_de_la_navigation_repond(tmp_path: Path):
         assert reponse.status_code == 200, f"le lien « {texte} » pointe sur {href} : {reponse.status_code}"
 
 
+def test_la_recherche_gtfs_par_gare_ou_ligne_n_est_plus_exposee(tmp_path: Path):
+    client = TestClient(create_app(tmp_path))
+
+    for path in ("/rechercher", "/ligne", "/api/lignes"):
+        assert client.get(path).status_code == 404, path
+    assert all(href not in {"/rechercher", "/ligne"} for href, _ in NAVIGATION)
+
+
 def test_les_libelles_de_la_navigation_sont_distincts():
     libelles = [texte for _, texte in NAVIGATION]
 
@@ -100,3 +108,15 @@ def test_chaque_libelle_de_la_navigation_est_affiche(tmp_path: Path):
 
     for _href, texte in NAVIGATION:
         assert texte in corps, f"le libellé « {texte} » n'est rendu nulle part"
+
+
+def test_la_page_de_comptage_partage_le_menu_complet_et_la_mise_en_page(tmp_path: Path):
+    client = TestClient(create_app(tmp_path))
+    page = client.get("/").text
+
+    assert page.count('class="site"') == 1
+    assert 'href="/" aria-current="page"' in page
+    for href, texte in NAVIGATION:
+        assert f'href="{href}"' in page, texte
+    assert "max-width: 72rem" in page
+    assert "pas une fréquentation officielle" not in page

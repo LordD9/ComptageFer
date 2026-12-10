@@ -3,6 +3,7 @@ import re
 from fastapi.testclient import TestClient
 
 from comptagefer.app import create_app
+from comptagefer.offer import open_stops
 
 
 def _count(photo: dict) -> dict:
@@ -61,7 +62,7 @@ def test_optional_load_indicators_are_kept_and_bounded(tmp_path):
     assert refused.status_code == 422
 
 
-def test_export_and_page_show_the_count_and_the_licence(tmp_path):
+def test_export_has_native_header_and_pages_document_the_licence(tmp_path):
     client = TestClient(create_app(tmp_path))
     photo = {
         "precedent": {"trip_id": "PREV", "status": "CANCELED"},
@@ -71,13 +72,16 @@ def test_export_and_page_show_the_count_and_the_licence(tmp_path):
     client.post("/api/sessions", json=_count(photo))
 
     page = client.get("/comptages")
+    methode = client.get("/methode")
     exported = client.get("/api/export.csv")
 
     assert page.status_code == 200
-    assert "pas une fréquentation officielle" in page.text
+    assert "pas une fréquentation officielle" not in page.text
     assert "railfan" in page.text
     assert "Lyon Part Dieu" in page.text
-    assert "Licence Ouverte 2.0" in exported.text
+    assert exported.text.splitlines()[0].startswith("created_at,origin,destination")
+    assert "Licence Ouverte 2.0" not in exported.text
+    assert "Licence Ouverte 2.0" in methode.text
     assert "railfan" in exported.text
     assert "CANCELED" in exported.text
 
@@ -127,6 +131,11 @@ def test_a_count_without_a_value_sorts_last_in_both_directions(tmp_path):
     Trié par effectif, il doit tomber en dernier — jamais en premier, où il
     se lirait comme le relevé le plus chargé alors qu'il n'a pas été compté.
     """
+    with open_stops(tmp_path / "stops.db") as stops:
+        stops.executemany(
+            "INSERT INTO stop (stop_id, name, is_area) VALUES (?, ?, 1)",
+            [("A", "Signale"), ("B", "Z")],
+        )
     client = TestClient(create_app(tmp_path))
     photo = {"precedent": None, "courant": {"trip_id": "T", "status": "SCHEDULED"}, "suivant": None}
     client.post("/api/sessions", json={**_count(photo), "client_id": "a", "passengers": 12,
@@ -258,7 +267,7 @@ def test_every_reading_page_shares_one_header_and_one_navigation(tmp_path):
     qui cesse de l'être ne se voit pas à l'œil sur cinq pages.
     """
     client = TestClient(create_app(tmp_path))
-    for chemin in ("/comptages", "/carte", "/rechercher", "/methode", "/ligne?ligne=R-TER-1"):
+    for chemin in ("/comptages", "/carte", "/methode"):
         page = client.get(chemin)
         assert page.status_code == 200, chemin
         assert page.text.count('class="barre"') == 2, f"{chemin} n'a pas l'en-tête ni le pied communs"

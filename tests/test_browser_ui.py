@@ -9,7 +9,7 @@ et c'est exactement ce que le formulaire de `/comptages` faisait : chaque
 le navigateur les répartissait dans ses colonnes alternativement.
 
 C'est la différence entre « le code dit ce qu'il veut dire » et « la page
-montre ce que le code veut dire » — voir `docs/regles.md` § 3.
+montre ce que le code veut dire »: seul un navigateur le montre.
 
 Le viewport est ici celui d'un écran large, et **pas** celui de la fixture
 `page` de `conftest.py`, qui est un iPhone : c'est le défaut qui n'existe
@@ -130,10 +130,10 @@ def test_chaque_libelle_est_bien_au_dessus_de_son_champ(page, site):
         )
 
 
-def test_les_quatre_champs_sont_sur_une_meme_rangee(page, site):
-    """Quatre filtres sur une rangée, pas quatre lignes.
+def test_les_cinq_champs_sont_sur_une_meme_rangee(page, site):
+    """Cinq filtres sur une rangée, pas cinq lignes.
 
-    La grille annonce quatre colonnes ; le test lit les positions réelles,
+    La grille annonce cinq colonnes ; le test lit les positions réelles,
     donc une règle CSS qui dirait le contraire — ou une qui serait ignorée
     par le navigateur — se verrait ici.
     """
@@ -146,8 +146,8 @@ def test_les_quatre_champs_sont_sur_une_meme_rangee(page, site):
              .map(p => Math.round(p.getBoundingClientRect().width))"""
     )
 
-    assert len(largeurs) == 4, f"il doit y avoir quatre champs de filtre : {largeurs}"
-    # Quatre colonnes de largeur égale : le plus écarté des deux à gauche et
+    assert len(largeurs) == 5, f"il doit y avoir cinq champs de filtre : {largeurs}"
+    # Cinq colonnes de largeur égale : le plus écarté des deux à gauche et
     # le plus à droite doivent se toucher, à la tolérance de rendu près.
     ecart = max(largeurs) - min(largeurs)
     assert ecart <= 2, f"les colonnes ne sont pas égales : {largeurs}"
@@ -233,28 +233,6 @@ def test_le_trajet_du_tableau_s_ouvre_le_releve(page, site):
     assert "client_id=jeton-tableau" in page.url
     assert "123 voyageurs" in page.text_content("dl.faits")
 
-
-def test_une_gare_trouvee_mene_a_ses_comptages(page, site):
-    """Le parcours complet de la recherche, tel qu'il se fait à la main.
-
-    Chercher, cliquer sur le nom, lire les comptages. Les trois étapes dans
-    un seul test : les séparer laisserait passer une recherche qui trouve et
-    un lien qui mène ailleurs, ce qui est précisément le défaut signalé.
-    """
-    page.set_viewport_size(LARGE)
-    page.goto(site + "/rechercher?q=Valence")
-
-    lien = page.locator("ul.stops a", has_text="Valence").first
-    assert lien.count() > 0, "le nom de la gare n'est pas cliquable dans les résultats"
-
-    with page.expect_navigation():
-        lien.click()
-    page.wait_for_selector("h1")
-
-    assert "Valence" in page.text_content("h1")
-    # La page existe et dit ce qu'elle est : « aucun comptage » est une
-    # réponse, une page muette n'en est pas une.
-    assert "comptage" in page.locator("main").inner_text().lower()
 
 
 def test_le_classement_aligne_les_nombres_en_colonne(page, site):

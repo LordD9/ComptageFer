@@ -4,7 +4,7 @@ Chacun de ces tests porte sur un constat fait **à l'écran**, par quelqu'un
 qui utilisait le site. Aucun n'aurait pu être trouvé par la relecture du
 code : les cinq pages répondaient 200, aucun lien n'était mort, et la suite
 était verte. C'est la démonstration que « la suite passe » ne dit rien de
-l'interface — voir `docs/regles.md` § 3.
+l'interface : seule une page rendue le montre.
 
 Chaque test dit dans son docstring ce qui n'allait pas, pour qu'on ne puisse
 pas défaire la correction sans lire pourquoi.
@@ -15,7 +15,7 @@ le HTML suffit parce que le défaut était dans le HTML.
 
 - Les filtres : le libellé d'un champ n'était plus au-dessus de son champ.
 - Les cartes : aucun lien vers le relevé, donc rien à cliquer.
-- `/rechercher` : les gares trouvées n'étaient pas cliquables.
+- Les routes `/rechercher` et `/ligne` ont été retirées ; les filtres restent dans `/comptages`.
 - `/` : le pseudo du compte connecté n'était pas repris dans le formulaire.
 - `/classement` : une pile de cartes illisibles les unes par rapport aux
   autres.
@@ -136,11 +136,11 @@ def test_chaque_champ_de_filtre_est_dans_sa_propre_boite(tmp_path):
             f"le libellé « {identifiant} » n'a pas son champ sous lui"
         )
 
-    # Et la grille en annonce quatre colonnes, pas cinq : le cinquième
-    # enfant est le `input hidden`, qui ne prend pas de place, donc une
-    # cinquième colonne vole de la largeur aux quatre champs.
-    assert "grid-template-columns: repeat(4, minmax(0, 1fr))" in page, (
-        "la grille des filtres doit annoncer quatre colonnes de largeur égale"
+    # Et la grille annonce une colonne par champ (cinq : deux dates, le mode,
+    # les deux gares), pas une de plus : les `input hidden` ne prennent pas de
+    # place, donc une colonne de trop volerait de la largeur aux champs.
+    assert "grid-template-columns: repeat(5, minmax(0, 1fr))" in page, (
+        "la grille des filtres doit annoncer cinq colonnes de largeur égale"
     )
     assert "repeat(4, 1fr) auto" not in page, (
         "l'ancienne grille à cinq colonnes est revenue : les libellés et leurs "
@@ -195,7 +195,7 @@ def test_la_page_d_un_releve_donne_tout_ce_que_le_csv_donne(tmp_path):
         comment="Voiture 3 pleine, Agent fantôme.",
         composition="UM3",
         perimetre="um",
-        materiel="Z 20500",
+        materiel="Z 20500 4 voitures",
         standing=40,
     )
 
@@ -277,7 +277,7 @@ def test_le_client_id_ne_peut_pas_s_echapper_de_la_page_d_un_releve(tmp_path):
     Il part dans une URL — donc dans un attribut `href` de la page publique
     — et il revient dans l'URL de la fiche. Un `client_id` contenant une
     double quote fermerait l'attribut et injecterait du HTML sur `/comptages`,
-    la page la plus consultée. Règle 1 de `docs/regles.md`, sans exception
+    la page la plus consultée. Toute donnée client est échappée, sans exception
     pour « un champ qui n'a pas de nom lisible ».
 
     Le test vérifie l'attribut, pas la page entière : la fiche rend un lien
@@ -296,32 +296,6 @@ def test_le_client_id_ne_peut_pas_s_echapper_de_la_page_d_un_releve(tmp_path):
     assert "%3Cscript%3E" in liste, (
         "le client_id doit être encodé dans l'URL : c'est ce qui empêche la "
         "sortie de l'attribut"
-    )
-
-
-# --- 3. `/rechercher` : une gare trouvée doit s'ouvrir ------------------------
-
-
-def test_une_gare_trouvee_est_un_lien_vers_ses_comptages(tmp_path):
-    """Les gares trouvées étaient du texte brut, donc la page était un cul-de-sac.
-
-    `/rechercher` répondait 200, affichait « Annecy » — et rien ne se passait
-    quand on le tapait. La recherche donne l'impression d'avoir trouvé,
-    puis ne mène nulle part : c'est le pire des deux, pire qu'un « rien
-    trouvé » qui aurait au moins été honnête.
-
-    Le lien porte le `stop_id`, jamais le nom : le nom n'est pas une clé et
-    deux gares peuvent porter le même nom.
-    """
-    _stops(tmp_path)
-    client = TestClient(create_app(tmp_path))
-    _poster(client, client_id="jeton-1")
-
-    page = client.get("/rechercher?q=Annecy")
-
-    assert page.status_code == 200
-    assert "href='/gare?stop=StopArea%3AAnnecy'" in page.text, (
-        "le nom de la gare n'est pas un lien vers ses comptages"
     )
 
 
@@ -423,15 +397,11 @@ def test_une_gare_hors_catalogue_le_dis_plutot_que_d_inventer_un_nom(tmp_path):
 
     assert page.status_code == 200
     assert "pas dans le catalogue" in _corps(page.text)
-    assert 'href="/rechercher"' in page.text, "la page doit offering la recherche"
 
 
-def test_la_recherche_sans_gare_trouvee_ne_permet_pas_de_cliquer(tmp_path):
-    """Une liste de gares n'est cliquable que si elle mène quelque part.
 
-    Le cas « gares trouvées mais aucune ligne » ne doit pas laisser un lien
-    vers une gare qui n'a pas de page.
-    """
+def test_la_page_gare_sans_identifiant_demande_une_gare(tmp_path):
+    """Sans identifiant de gare, la page ne doit pas inventer de résultat."""
     _stops(tmp_path)
     client = TestClient(create_app(tmp_path))
 
@@ -483,7 +453,7 @@ def test_sans_compte_le_champ_pseudo_reste_vide(tmp_path):
 def test_le_pseudo_du_compte_ne_peut_pas_casser_la_page_de_saisie(tmp_path):
     """Un pseudo est une donnée de la base, et il part dans un attribut HTML.
 
-    Règle 1 de `docs/regles.md` : une double quote dans le pseudo fermerait
+    Toute donnée client est échappée : une double quote dans le pseudo fermerait
     l'attribut `value` et injecterait du HTML sur **la page la plus visitée
     du site**, celle de la saisie. Le pseudo est échappé avant d'être mis
     dans la page.

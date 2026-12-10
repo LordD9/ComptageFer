@@ -10,7 +10,7 @@ import threading
 import time
 import urllib.request
 import zipfile
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from html import escape
 from io import BytesIO
 from pathlib import Path
@@ -21,16 +21,20 @@ from fastapi import FastAPI, Form, HTTPException, Query, Request, Response
 from fastapi.responses import HTMLResponse, PlainTextResponse
 
 from comptagefer import compte as compte_module
+from comptagefer import materiel as materiel_module
+from comptagefer import retours as retours_module
 from comptagefer import score as score_module
 from comptagefer.affichage import chrome
 from comptagefer.carte import counted_features
 from comptagefer.carte import map_page as carte_page
+from comptagefer.changelog import changelog_page
 from comptagefer.compte import COOKIE_COMPTE, compte_de_session
 from comptagefer.compte import preparer as preparer_compte
 from comptagefer.filtres import (
     PAR_PAGE,
     Filtres,
     conditions,
+    enregistrer_fonctions,
     par_paire,
     trier_paires,
 )
@@ -42,8 +46,8 @@ from comptagefer.filtres import lien as lien_comptages
 from comptagefer.filtres import (
     lire as lire_filtres,
 )
-from comptagefer.offer import nearest_stops, open_stops, search_stops, trips_serving
-from comptagefer.page import PAGE, page_avec_pseudo
+from comptagefer.offer import cle_gare, nearest_stops, open_stops, search_stops, trips_serving
+from comptagefer.page import page_comptage
 from comptagefer.publish import (
     Publication,
     config_from_env,
@@ -56,12 +60,11 @@ from comptagefer.rt import (
     cache_status,
     poll_once,
 )
+from comptagefer.rt_francilien import store_siri_francilien
 from comptagefer.securite import https_actif, origine_autorisee
 from comptagefer.timetable import (
     find_line,
-    line_stops,
     listed_trips,
-    search_lines,
     stops_between,
     trip_stops_all,
 )
@@ -85,10 +88,24 @@ STOPS_URL = "https://eu.ftp.opendatasoft.com/sncf/plandata/Export_OpenData_SNCF_
 # permet de les importer dans la même base sans qu'un trip_id national soit
 # écrasé par un francilien, ou l'inverse.
 TRANSILIEN_URL = "https://eu.ftp.opendatasoft.com/sncf/gtfs/transilien-gtfs.zip"
+# Version du contenu de `timetable.db`. 2 : le francilien lit `calendar.txt`,
+# nomme ses trains par ligne (« RER B », « Transilien L ») et ne garde que les
+# gares ferroviaires dans `stops.db`. 3 : numéros de train et table UIC pour
+# le temps réel francilien (SIRI SNCF). Une base plus
+# ancienne réimporte le jeu francilien au démarrage, une seule fois.
+TIMETABLE_VERSION = 3
+SIRI_FRANCILIEN_TOURS = 3
 
 # Les fichiers lus dans chaque archive. Un GTFS n'est pas obligé d'avoir le
 # même contenu que son voisin ; on prend ce qui est là plutôt que d'exiger.
-GTFS_FILES = ("stops.txt", "trips.txt", "stop_times.txt", "calendar_dates.txt", "routes.txt")
+GTFS_FILES = (
+    "stops.txt",
+    "trips.txt",
+    "stop_times.txt",
+    "calendar_dates.txt",
+    "calendar.txt",
+    "routes.txt",
+)
 
 # Une session d'administration tient une heure de travail, pas plus. Le
 # dictionnaire qui les porte est en mémoire : sans expiration il ne redescend
@@ -135,23 +152,41 @@ SCHEMA_SAISIE = (
     ("created_at", "TEXT NOT NULL"),
     ("legs", "TEXT"),
     ("trajet", "TEXT"),
+    ("voitures", "TEXT"),
+    ("rames", "TEXT"),
+    ("is_historical", "INTEGER NOT NULL DEFAULT 0"),
+    ("observed_at", "TEXT"),
+    ("nb_voitures", "INTEGER"),
+    ("representativite", "TEXT"),
 )
+
+HISTORIQUE_MAX = timedelta(days=15)
+PARIS_TZ = ZoneInfo("Europe/Paris")
 
 # Ce que « composition » veut dire, et pourquoi c'est une liste fermée.
 #
-# Une US est une seule voiture ; une UM2, deux ; une UM3, trois. Ce n'est pas
-# une convention de saisie : c'est ce qui décide si un effectif se lit par
-# voiture ou par rame. Un champ libre accepterait « UM2 (ramesihat) » et
+# Une US est une rame ; une UM2, deux ; une UM3, trois. Ce n'est pas une
+# convention de saisie : c'est ce qui décide combien de rames l'effectif couvre. Un champ libre accepterait « UM2 (ramesihat) » et
 # « deux voitures », et le lecteur du CSV ne saurait plus dire si 180 voyageurs
 # se multiplient par 2. Une liste fermée rend la donnée calculable, ou absente.
 COMPOSITIONS = {"US": 1, "UM2": 2, "UM3": 3}
 
-# Ce que l'effectif de la saisie compte : une voiture, ou la rame entière.
-# Un train francilien peut être une UM3, et celui qui compte peut être monté
-# dans une seule voiture. Sans cette distinction, 180 voyageurs dans une voiture
-# d'une UM3 et 180 dans les trois sont le même relevé — et c'est précisément la
-# différence qui donne la charge à l'échelle de la rame.
+# Ce que l'effectif de la saisie compte : « um » (la rame entière) ou
+# « voiture », quand le détail voiture par voiture accompagne l'effectif. Le
+# schéma vient du matériel, ou du nombre de voitures donné sans matériel ; des
+# voitures passées en font un comptage partiel (voir `_representativite`).
 PERIMETRES = {"voiture", "um"}
+
+# Ce que valent les voitures comptées d'un comptage partiel, rapportées à
+# celles qu'on n'a pas comptées. Sans cette précision, 40 voyageurs dans deux
+# voitures sur cinq ne se rapportent à rien : la voiture de tête d'un RER
+# bondé n'est pas celle de queue. Liste fermée pour la
+# même raison que la composition, la valeur décide d'un calcul.
+REPRESENTATIVITES = {
+    "representative": "voitures comptées représentatives des autres",
+    "moins": "voitures comptées moins fréquentées que les autres",
+    "plus": "voitures comptées plus fréquentées que les autres",
+}
 
 
 def _clef_par_genre(connection: sqlite3.Connection) -> None:
@@ -231,6 +266,42 @@ def create_app(
         if not {"materiel", "composition", "perimetre"} <= columns:
             for nom in ("materiel", "composition", "perimetre"):
                 connection.execute(f"ALTER TABLE saisie ADD COLUMN {nom} TEXT")
+        # Les deux répartitions du comptage par matériel. Elles sont ajoutées
+        # ici **et** déclarées dans `SCHEMA_SAISIE` : la liste de recopie de
+        # `_clef_par_genre` se tire de `SCHEMA_SAISIE` par nom, donc une
+        # colonne déclarée mais jamais ajoutée à une base existante la fait
+        # planter au démarrage — et une base neuve, elle, passe.
+        if not {"voitures", "rames"} <= columns:
+            for nom in ("voitures", "rames"):
+                connection.execute(f"ALTER TABLE saisie ADD COLUMN {nom} TEXT")
+        if "is_historical" not in columns:
+            connection.execute(
+                "ALTER TABLE saisie ADD COLUMN is_historical INTEGER NOT NULL DEFAULT 0"
+            )
+        if "observed_at" not in columns:
+            connection.execute("ALTER TABLE saisie ADD COLUMN observed_at TEXT")
+        # Même piège que pour les répartitions : déclarées dans `SCHEMA_SAISIE`,
+        # donc ajoutées ici, sinon la recopie de `_clef_par_genre` plante.
+        if "nb_voitures" not in columns:
+            connection.execute("ALTER TABLE saisie ADD COLUMN nb_voitures INTEGER")
+        if "representativite" not in columns:
+            connection.execute("ALTER TABLE saisie ADD COLUMN representativite TEXT")
+        anciennes_dates = (
+            connection.execute(
+                "SELECT rowid, created_at FROM saisie WHERE observed_at IS NULL"
+            ).fetchall()
+            if "created_at" in columns else []
+        )
+        dates_a_migrer = []
+        for rowid, date in anciennes_dates:
+            observed_at = _timestamp_aware(date, assume_utc=True)
+            if observed_at is not None:
+                dates_a_migrer.append((observed_at.isoformat(), rowid))
+        connection.executemany(
+            "UPDATE saisie SET observed_at = ? WHERE rowid = ?",
+            dates_a_migrer,
+        )
+        connection.execute("UPDATE saisie SET is_historical = 0 WHERE is_historical IS NULL")
         # `compte_id` vient de la phase 9 et n'est pas dans `SCHEMA_SAISIE` :
         # cette liste sert aussi à la copie de migration de `_clef_par_genre`,
         # et une colonne qui n'y est pas disparaît au passage. D'où l'ordre :
@@ -239,6 +310,12 @@ def create_app(
         # casserait toute base déjà migrée.
         _clef_par_genre(connection)
         preparer_compte(connection)
+        retours_module.preparer(connection)
+        if "created_at" in columns:
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS saisie_date_observee ON saisie "
+                "((CASE WHEN is_historical = 1 THEN observed_at ELSE created_at END))"
+            )
 
     timetable = data_dir / "timetable.db"
     stops_database = data_dir / "stops.db"
@@ -249,7 +326,7 @@ def create_app(
     def page_privee(request: Request) -> bool:
         return any(
             request.url.path == prefixe or request.url.path.startswith(prefixe + "/")
-            for prefixe in ("/compte", "/admin")
+            for prefixe in ("/compte", "/admin", "/retours")
         )
 
     def confidentialite(reponse: Response) -> None:
@@ -307,26 +384,34 @@ def create_app(
 
         Le pseudo vient de `compte_de_session`, qui lit la base : le cookie
         est `httpOnly`, donc la page ne peut pas le lire, et un jeton signé
-        par la page serait un jeton qu'une injection lit (voir
-        `docs/regles.md` § 1). Sans session, la page est rendue telle
+        par la page serait un jeton qu'une injection lit. Sans session, la page est rendue telle
         quelle — c'est le cas le plus fréquent et il ne doit coûter aucune
         lecture en base.
         """
         identifiant = _compte_de_cookie(request)
         if identifiant is None:
-            return PAGE
+            return page_comptage()
         try:
             pseudo = compte_module.pseudo_de(database, identifiant)
         except sqlite3.DatabaseError:
             # Une base verrouillée ne doit pas faire échouer la saisie, qui
             # est le chemin par défaut du site : on rend la page sans pseudo
             # pré-rempli, et le comptage reste possible.
-            return PAGE
-        return page_avec_pseudo(pseudo)
+            return page_comptage()
+        return page_comptage(pseudo)
 
     @app.get("/api/stops")
-    def stops(q: str = "") -> list[dict]:
-        return search_stops(data_dir / "stops.db", q)
+    def stops(q: str = Query("", max_length=120), tout: bool = False) -> list[dict]:
+        """Les gares dont le nom contient `q`, sans égard à la casse ni aux accents.
+
+        Sans `tout` : au plus 8 gares, comme la page de saisie les affiche.
+        Avec `tout=1` : la liste **complète** des correspondances, mais seulement
+        quand `q` compte au moins 5 caractères (une fois normalisée) et dans la
+        limite d'un plafond de sécurité ; en deçà, `tout` est sans effet. Le
+        paramètre est explicite plutôt qu'une limite calculée selon la longueur :
+        la page de saisie, qui n'a pas à changer, garde ainsi sa liste courte.
+        """
+        return search_stops(data_dir / "stops.db", q, complete=tout)
 
     @app.get("/api/stops/nearest")
     def nearby(lat: float, lon: float) -> list[dict]:
@@ -355,6 +440,49 @@ def create_app(
             )
         return trips_serving(data_dir / "rt.db", from_, to, parsed, stops_database=data_dir / "stops.db")
 
+    @app.get("/api/trips/historical")
+    def historical_trips(
+        from_: str = Query(alias="from"),
+        to: str = Query(),
+        at: str | None = Query(None),
+        jour: str | None = Query(None, max_length=10),
+    ) -> list[dict]:
+        """Les trains théoriques d'un moment passé, ou de toute une journée.
+
+        Avec `jour` (AAAA-MM-JJ, heure de Paris), la liste couvre la journée
+        entière : on choisit son train dans la liste au lieu de deviner une
+        heure. `at` reste accepté pour les clients en cache, avec sa fenêtre de
+        quatre heures.
+        """
+        if jour is not None:
+            debut, fin = _bornes_jour(jour)
+            moment, fenetre = debut + (fin - debut) / 2, (fin - debut) / 2
+        else:
+            observed_at = _timestamp_aware(at)
+            if observed_at is None:
+                raise HTTPException(status_code=422, detail="`at` doit être une date ISO avec fuseau")
+            _verifier_borne_historique(observed_at)
+            moment, fenetre = observed_at, timedelta(hours=2)
+        if not timetable.exists():
+            raise HTTPException(status_code=503, detail="horaires théoriques indisponibles")
+        trains = listed_trips(
+            timetable,
+            data_dir / "rt.db",
+            from_,
+            to,
+            moment,
+            window=fenetre,
+            neighbor_window=max(fenetre + timedelta(hours=6), timedelta(hours=12)),
+            stops_database=stops_database,
+            historical=True,
+        )
+        maintenant = _maintenant_utc()
+        return [
+            train for train in trains
+            if (depart := _timestamp_aware(train.get("departure_time"))) is not None
+            and maintenant - HISTORIQUE_MAX <= depart <= maintenant
+        ]
+
     @app.get("/api/trip-stops")
     def trip_stops(
         trip: str,
@@ -373,7 +501,7 @@ def create_app(
 
     @app.get("/api/sessions")
     def list_sessions() -> list[dict]:
-        return _list_saisies(database)
+        return _avec_noms_od(stops_database, _list_saisies(database))
 
     @app.get("/comptages", response_class=HTMLResponse)
     def comptages(
@@ -383,6 +511,8 @@ def create_app(
         jusqu: str = Query("", max_length=10),
         mode: str = Query("", max_length=12),
         ligne: str = Query("", max_length=120),
+        gare: str = Query("", max_length=120),
+        gare2: str = Query("", max_length=120),
         vue: str = Query("", max_length=16),
         # `str` et pas `int` : une URL reçoit des fautes de frappe, et
         # `?page=beaucoup` doit donner une page lisible, pas une 422.
@@ -409,12 +539,17 @@ def create_app(
             jusqu,
             mode,
             ligne,
+            gare,
+            gare2,
             lignes_disponibles=lambda nom: (
                 find_line(timetable, nom) if _lignes_disponibles(timetable) else None
             ),
+            gares_disponibles=lambda nom: _gare_connue(stops_database, nom),
         )
         trips = _trips_de_ligne(timetable, filtres.ligne)
-        rows, total = _saisies_filtrees(database, filtres, trips)
+        gares = _stops_de_gare(stops_database, filtres.gare)
+        gares2 = _stops_de_gare(stops_database, filtres.gare2)
+        rows, total = _saisies_filtrees(database, filtres, trips, gares, gares2)
         return _reading_page(
             rows,
             tri=tri,
@@ -423,70 +558,25 @@ def create_app(
             vue=vue,
             page=_page_depuis(page),
             total=total,
+            stops_database=stops_database,
         )
 
     @app.get("/carte", response_class=HTMLResponse)
     def carte() -> str:
-        rows = _list_saisies(database)
-        # `total` est le nombre de relevés collectés, `placos` le nombre de
-        # traits dessinés : l'écart entre les deux est l'information utile, il
-        # ne faut donc pas les confondre. Mais le décompte ignorait les trains
-        # signalés, qui sont eux dessinés — la page pouvait alors annoncer
-        # « 0 comptage au total, 1 sur la carte ».
+        # Les signalements ne sont ni des comptages ni des tracés non plaçables.
+        rows = [row for row in _list_saisies(database) if row.get("kind") != "missing"]
         return carte_page(counted_features(data_dir / "stops.db", rows), len(rows))
-
-    @app.get("/api/lignes", response_class=PlainTextResponse)
-    def api_lignes(q: str = Query("", max_length=80)) -> PlainTextResponse:
-        """Les lignes dont le nom court ou le nom long contient la recherche.
-
-        La clé est le `route_id`, jamais le nom court : le GTFS national
-        attribue le même « C13 » à six lignes différentes, donc une URL
-        construite sur le nom court ouvrirait une page au hasard.
-        """
-        return PlainTextResponse(
-            json.dumps(search_lines(timetable, q), ensure_ascii=False),
-            media_type="application/json",
-        )
-
-    @app.get("/ligne", response_class=HTMLResponse)
-    def ligne(ligne_id: str = Query("", alias="ligne", max_length=120)) -> str:
-        """Les comptages d'une ligne, ou une invitation à en faire un.
-
-        Une ligne sans comptage n'est pas une page vide : la liste des arrêts
-        est déjà là, et c'est exactement ce qu'il faut pour partir compter.
-        """
-        identifiant = ligne_id.strip()
-        if not identifiant:
-            return _plain_reading_page("Quelle ligne ?", _link("/rechercher", "Rechercher une ligne"))
-        trouvee = find_line(timetable, identifiant)
-        if trouvee is None:
-            return _plain_reading_page(
-                "Cette ligne n'est pas dans le GTFS national.",
-                _link("/rechercher", "Rechercher une ligne"),
-            )
-        return _line_page(
-            trouvee,
-            _saisies_de_ligne(database, timetable, identifiant),
-            line_stops(timetable, identifiant, data_dir / "stops.db"),
-        )
-
-    @app.get("/rechercher", response_class=HTMLResponse)
-    def rechercher(q: str = Query("", max_length=80)) -> str:
-        return _search_page(q, stops_database, timetable)
 
     @app.get("/gare", response_class=HTMLResponse)
     def gare(stop: str = Query("", alias="stop", max_length=120)) -> str:
         """Les comptages d'une gare, et rien d'autre.
 
-        `/rechercher` trouvait une gare et n'affichait qu'un nom en texte
-        brut : la liste ne pouvait se sélectionner, donc la gare trouvée
-        était un cul-de-sac. Cette route est la sortie de cette impasse —
-        le nom devient un lien, et le lien mène ici.
+        Cette page reste accessible par identifiant de gare et montre les
+        comptages qui la touchent.
 
         Une gare sans comptage n'est pas une page d'erreur : la page dit
-        qu'il n'y en a pas encore et propose d'en compter un. C'est la même
-        règle que `/ligne`, et pour la même raison — une gare muette est
-        une gare qui attend son premier comptage, pas une gare inexistante.
+        qu'il n'y en a pas encore et propose d'en compter un. Une gare muette
+        attend son premier comptage, ce n'est pas une gare inexistante.
         """
         return _gare_page(database, stops_database, stop.strip())
 
@@ -507,13 +597,53 @@ def create_app(
         La page est indexable et partageable : son URL est la clé
         `(client_id, kind)`, les deux colonnes de la clé primaire. Le
         `client_id` vient du navigateur, donc il est échappé comme n'importe
-        quelle donnée client — règle 1 de `docs/regles.md`.
+        quelle donnée client (voir `tests/test_regles.py`).
         """
-        return _releve_page(database, client_id, kind)
+        return _releve_page(database, client_id, kind, stops_database=stops_database)
 
     @app.get("/methode", response_class=HTMLResponse)
     def methode() -> str:
         return _method_page()
+
+    @app.get("/changelog", response_class=HTMLResponse)
+    def changelog() -> str:
+        return changelog_page()
+
+    @app.get("/retours", response_class=HTMLResponse)
+    def retours_page(request: Request, envoye: int = Query(0)) -> str:
+        return retours_module.formulaire(confirmation=envoye == 1)
+
+    @app.post("/retours", response_class=HTMLResponse)
+    async def retours_submit(request: Request) -> Response:
+        form = await request.form()
+        message = str(form.get("message") or "").strip()
+        email_saisi = str(form.get("email") or "")
+        try:
+            email = retours_module.normaliser_email(email_saisi)
+        except ValueError:
+            return HTMLResponse(
+                retours_module.formulaire(message, "Adresse électronique invalide.", email=email_saisi),
+                status_code=400,
+            )
+        if form.get("website"):
+            return HTMLResponse(retours_module.formulaire(erreur="Envoi refusé."), status_code=400)
+        if not message:
+            return HTMLResponse(
+                retours_module.formulaire(erreur="Veuillez saisir un message.", email=email_saisi), status_code=400
+            )
+        if len(message) > retours_module.MAX_MESSAGE:
+            return HTMLResponse(
+                retours_module.formulaire(message, "Votre message dépasse 5 000 caractères.", email=email_saisi),
+                status_code=400,
+            )
+        retry_after = retours_module.enregistrer(database, message, email=email)
+        if retry_after is not None:
+            return HTMLResponse(
+                retours_module.formulaire(message, "Trop de retours ont été reçus. Réessayez plus tard.", email=email_saisi),
+                status_code=429,
+                headers={"Retry-After": str(retry_after), "Cache-Control": "no-store"},
+            )
+        return Response(status_code=303, headers={"Location": "/retours?envoye=1"})
 
     @app.get("/api/export.csv")
     def export_csv() -> PlainTextResponse:
@@ -540,7 +670,7 @@ def create_app(
         """Publier tout de suite, pour vérifier la clé sans attendre minuit."""
         if not admin_open(request):
             raise HTTPException(status_code=401, detail="connexion requise")
-        return _admin_list(_list_saisies(database), publication.publish_now())
+        return admin_dashboard(publication=publication.publish_now())
 
     @app.post("/api/sessions")
     def sessions(request: Request, body: dict) -> dict:
@@ -562,7 +692,13 @@ def create_app(
 
     @app.post("/api/missing")
     def missing(request: Request, body: dict) -> dict:
-        return _save_saisie(database, body, kind="missing", compte_id=_compte_de_cookie(request))
+        return _save_saisie(
+            database,
+            body,
+            kind="missing",
+            stops_database=stops_database,
+            compte_id=_compte_de_cookie(request),
+        )
 
     def _compte_de_cookie(request: Request) -> str | None:
         """Le compte du cookie de session, ou `None`.
@@ -711,8 +847,8 @@ def create_app(
             # Une base verrouillée rendait un 500 nu : la page publique du
             # classement disparaissait, sans explication, et le visiteur ne
             # pouvait pas distinguer « le site est cassé » de « il n'y a
-            # personne ». C'est la règle 2 de `docs/regles.md` appliquée à une
-            # lecture : elle ne dit pas « personne » — ce serait un mensonge —
+            # personne ». Une réponse qui perd une donnée ne doit pas être silencieuse, et
+            # cela vaut pour une lecture : elle ne dit pas « personne » — ce serait un mensonge —
             # elle dit qu'elle n'a pas pu lire.
             #
             # `/compte` et `/api/sessions` traitent déjà `DatabaseError` de la
@@ -777,6 +913,13 @@ def create_app(
                 + "<h2>" + depart + " → " + arrivee + "</h2>"
                 + "<p>" + escape(titre) + "</p>"
                 + '<p class="mention">Fiabilité ' + fiabilite + "</p>"
+                + '<p><a href="/compte/modifier?client_id=' + quote(str(releve["client_id"]))
+                + '&amp;kind=' + quote(str(releve["kind"])) + '">Modifier</a></p>'
+                + '<form method="post" action="/compte/supprimer">'
+                + '<input type="hidden" name="client_id" value="' + escape(str(releve["client_id"])) + '">'
+                + '<input type="hidden" name="kind" value="' + escape(str(releve["kind"])) + '">'
+                + '<label><input type="checkbox" name="confirmation" value="oui" required> Confirmer la suppression</label>'
+                + '<button type="submit">Supprimer</button></form>'
                 + _bouton_signaler(deja, releve)
                 + "</article>"
             )
@@ -800,6 +943,100 @@ def create_app(
         )
         return chrome("Votre compte", corps, actif="/compte")
 
+    def releve_a_modifier(client_id: str, kind: str, compte_id: str | None = None) -> dict | None:
+        with sqlite3.connect(database) as connection:
+            connection.row_factory = sqlite3.Row
+            sql = "SELECT * FROM saisie WHERE client_id = ? AND kind = ?"
+            params: tuple = (client_id, kind)
+            if compte_id is not None:
+                sql += " AND compte_id = ?"
+                params += (compte_id,)
+            row = connection.execute(sql, params).fetchone()
+        return None if row is None else dict(row)
+
+    def compte_editeur(request: Request) -> str:
+        jeton = request.cookies.get(COOKIE_COMPTE, "")
+        if not jeton:
+            raise HTTPException(status_code=401, detail="connexion requise")
+        try:
+            identifiant = compte_de_session(database, jeton)
+        except sqlite3.DatabaseError:
+            raise HTTPException(status_code=503, detail="session temporairement indisponible") from None
+        if identifiant is None:
+            raise HTTPException(status_code=401, detail="connexion requise")
+        return identifiant
+
+    def mettre_a_jour_releve(
+        client_id: str, kind: str, values: dict, compte_id: str | None = None,
+        ancienne_structure: str | None = None, verifier_structure: bool = False,
+    ) -> bool:
+        sets = ", ".join(f"{name} = ?" for name in values)
+        params = tuple(values.values()) + (client_id, kind)
+        sql = f"UPDATE saisie SET {sets} WHERE client_id = ? AND kind = ?"
+        if compte_id is not None:
+            sql += " AND compte_id = ?"
+            params += (compte_id,)
+        if verifier_structure:
+            sql += " AND legs IS ?"
+            params += (ancienne_structure,)
+        with sqlite3.connect(database) as connection:
+            cursor = connection.execute(sql, params)
+            return cursor.rowcount == 1
+
+    @app.get("/compte/modifier", response_class=HTMLResponse)
+    def compte_modifier_page(request: Request, client_id: str = Query(""), kind: str = Query("")) -> str:
+        compte_id = compte_editeur(request)
+        if kind not in {"count", "serpent", "missing"}:
+            raise HTTPException(status_code=404, detail="relevé introuvable")
+        try:
+            row = releve_a_modifier(client_id, kind, compte_id)
+        except sqlite3.DatabaseError:
+            raise HTTPException(status_code=503, detail="relevés temporairement indisponibles") from None
+        if row is None:
+            raise HTTPException(status_code=404, detail="relevé introuvable")
+        return chrome("Modifier le relevé", _edition_page(row), actif="/compte", extra_css=_EDITION_CSS)
+
+    @app.post("/compte/modifier", response_class=HTMLResponse)
+    async def compte_modifier(request: Request) -> HTMLResponse:
+        compte_id = compte_editeur(request)
+        form = await request.form()
+        client_id, kind = str(form.get("client_id") or ""), str(form.get("kind") or "")
+        if kind not in {"count", "serpent", "missing"}:
+            raise HTTPException(status_code=422, detail="genre de relevé invalide")
+        try:
+            # Le contrôle d'accès et l'écriture filtrent tous deux par la clé et
+            # le propriétaire ; le compte fourni dans le formulaire est ignoré.
+            row = releve_a_modifier(client_id, kind, compte_id)
+            if row is None:
+                raise HTTPException(status_code=404, detail="relevé introuvable")
+            values = _edition_values(dict(form), kind, row.get("legs"))
+            if not mettre_a_jour_releve(client_id, kind, values, compte_id, row.get("legs"), kind == "serpent"):
+                raise HTTPException(status_code=409, detail="le relevé a changé, rechargez la page")
+        except sqlite3.DatabaseError:
+            raise HTTPException(status_code=503, detail="relevés temporairement indisponibles") from None
+        return HTMLResponse(status_code=303, headers={"location": "/compte"})
+
+    @app.post("/compte/supprimer", response_class=HTMLResponse)
+    async def compte_supprimer(request: Request) -> HTMLResponse:
+        compte_id = compte_editeur(request)
+        form = await request.form()
+        client_id, kind = str(form.get("client_id") or ""), str(form.get("kind") or "")
+        if kind not in {"count", "serpent", "missing"}:
+            raise HTTPException(status_code=422, detail="genre de relevé invalide")
+        if form.get("confirmation") != "oui":
+            raise HTTPException(status_code=422, detail="confirmation requise")
+        try:
+            with sqlite3.connect(database) as connection:
+                cursor = connection.execute(
+                    "DELETE FROM saisie WHERE client_id = ? AND kind = ? AND compte_id = ?",
+                    (client_id, kind, compte_id),
+                )
+                if cursor.rowcount != 1:
+                    raise HTTPException(status_code=404, detail="relevé introuvable")
+        except sqlite3.DatabaseError:
+            raise HTTPException(status_code=503, detail="relevés temporairement indisponibles") from None
+        return HTMLResponse(status_code=303, headers={"location": "/compte"})
+
     def admin_open(request: Request) -> bool:
         cookie = request.cookies.get("comptagefer_admin", "")
         if not cookie:
@@ -812,11 +1049,92 @@ def create_app(
             return False
         return True
 
+    def admin_dashboard(
+        onglet: str = "comptages",
+        retours_page: int = 1,
+        publication: dict | None = None,
+    ) -> str:
+        if onglet == "retours":
+            retours_html = retours_module.panneau_admin(database, retours_page)
+            return _admin_list([], onglet="retours", retours_html=retours_html)
+        return _admin_list(
+            _list_saisies(database),
+            publication=publication,
+            signalements=compte_module.signalements(database),
+        )
+
+    def page_retours_depuis_requete(request: Request, apres_modification: bool = False) -> int:
+        valeur = request.query_params.get("retours_page", "1")
+        if not valeur.isdecimal() or len(valeur) > 12:
+            return 1
+        page = max(1, int(valeur))
+        pages = max(
+            1,
+            (retours_module.compter(database) + retours_module.PAGE_RETOURS - 1)
+            // retours_module.PAGE_RETOURS,
+        )
+        if page > pages:
+            return pages if apres_modification else 1
+        return page
+
+    def url_admin_retours(page: int) -> str:
+        suffixe = f"&retours_page={page}" if page > 1 else ""
+        return f"/admin?onglet=retours{suffixe}"
+
+    def identifiant_retour(identifiant: str) -> int | None:
+        if not identifiant.isdecimal() or len(identifiant) > 19:
+            return None
+        valeur = int(identifiant)
+        return valeur if 0 < valeur <= 9_223_372_036_854_775_807 else None
+
     @app.get("/admin", response_class=HTMLResponse)
-    def admin(request: Request) -> str:
+    def admin(
+        request: Request,
+        onglet: str = Query("comptages"),
+        retours_page: str = Query("1"),
+    ) -> str:
         if not admin_open(request):
             return _admin_login()
-        return _admin_list(_list_saisies(database), signalements=compte_module.signalements(database))
+        if onglet != "retours" or any(
+            cle not in {"onglet", "retours_page"} for cle in request.query_params
+        ):
+            return admin_dashboard()
+        page = page_retours_depuis_requete(request)
+        return admin_dashboard(onglet="retours", retours_page=page)
+
+    @app.get("/admin/modifier", response_class=HTMLResponse)
+    def admin_modifier_page(request: Request, client_id: str = Query(""), kind: str = Query("")) -> str:
+        if not admin_open(request):
+            raise HTTPException(status_code=401, detail="connexion requise")
+        if kind not in {"count", "serpent", "missing"}:
+            raise HTTPException(status_code=404, detail="relevé introuvable")
+        try:
+            row = releve_a_modifier(client_id, kind)
+        except sqlite3.DatabaseError:
+            raise HTTPException(status_code=503, detail="relevés temporairement indisponibles") from None
+        if row is None:
+            raise HTTPException(status_code=404, detail="relevé introuvable")
+        return chrome("Modifier le relevé", _edition_page(row, admin=True), actif="/admin", extra_css=_EDITION_CSS)
+
+    @app.post("/admin/modifier", response_class=HTMLResponse)
+    async def admin_modifier(request: Request) -> str:
+        if not admin_open(request):
+            raise HTTPException(status_code=401, detail="connexion requise")
+        form = await request.form()
+        client_id, kind = str(form.get("client_id") or ""), str(form.get("kind") or "")
+        if kind not in {"count", "serpent", "missing"}:
+            raise HTTPException(status_code=422, detail="genre de relevé invalide")
+        try:
+            row = releve_a_modifier(client_id, kind)
+            if row is None:
+                raise HTTPException(status_code=404, detail="relevé introuvable")
+            values = _edition_values(dict(form), kind, row.get("legs"))
+            if not mettre_a_jour_releve(client_id, kind, values, ancienne_structure=row.get("legs"),
+                                        verifier_structure=kind == "serpent"):
+                raise HTTPException(status_code=409, detail="le relevé a changé, rechargez la page")
+        except sqlite3.DatabaseError:
+            raise HTTPException(status_code=503, detail="relevés temporairement indisponibles") from None
+        return admin_dashboard()
 
     @app.post("/admin/login", response_class=HTMLResponse)
     def admin_login(response: Response, token: str = Form("")) -> str:
@@ -834,7 +1152,7 @@ def create_app(
             max_age=SESSION_SECONDS,
             path="/",
         )
-        return _admin_list(_list_saisies(database), signalements=compte_module.signalements(database))
+        return admin_dashboard()
 
     @app.post("/admin/supprimer", response_class=HTMLResponse)
     def admin_delete(
@@ -857,14 +1175,43 @@ def create_app(
         """
         if not admin_open(request):
             raise HTTPException(status_code=401, detail="connexion requise")
-        if not kind:
-            raise HTTPException(status_code=422, detail="genre de relevé requis")
-        with sqlite3.connect(database) as connection:
-            connection.execute(
-                "DELETE FROM saisie WHERE client_id = ? AND kind = ?",
-                (client_id, kind),
-            )
-        return _admin_list(_list_saisies(database), signalements=compte_module.signalements(database))
+        if kind not in {"count", "serpent", "missing"}:
+            raise HTTPException(status_code=422, detail="genre de relevé invalide")
+        try:
+            with sqlite3.connect(database) as connection:
+                cursor = connection.execute(
+                    "DELETE FROM saisie WHERE client_id = ? AND kind = ?",
+                    (client_id, kind),
+                )
+                if cursor.rowcount != 1:
+                    raise HTTPException(status_code=404, detail="relevé introuvable")
+        except sqlite3.DatabaseError:
+            raise HTTPException(status_code=503, detail="relevés temporairement indisponibles") from None
+        return admin_dashboard()
+
+    @app.post("/admin/retours/{identifiant}/traiter", response_class=HTMLResponse)
+    def admin_traiter_retour(request: Request, identifiant: str) -> Response:
+        if not admin_open(request):
+            raise HTTPException(status_code=401, detail="connexion requise")
+        id_retour = identifiant_retour(identifiant)
+        if id_retour is None:
+            raise HTTPException(status_code=404, detail="retour introuvable")
+        if not retours_module.traiter(database, id_retour):
+            raise HTTPException(status_code=404, detail="retour introuvable")
+        page = page_retours_depuis_requete(request, apres_modification=True)
+        return Response(status_code=303, headers={"Location": url_admin_retours(page)})
+
+    @app.post("/admin/retours/{identifiant}/supprimer", response_class=HTMLResponse)
+    def admin_supprimer_retour(request: Request, identifiant: str) -> Response:
+        if not admin_open(request):
+            raise HTTPException(status_code=401, detail="connexion requise")
+        id_retour = identifiant_retour(identifiant)
+        if id_retour is None:
+            raise HTTPException(status_code=404, detail="retour introuvable")
+        if not retours_module.supprimer(database, id_retour):
+            raise HTTPException(status_code=404, detail="retour introuvable")
+        page = page_retours_depuis_requete(request, apres_modification=True)
+        return Response(status_code=303, headers={"Location": url_admin_retours(page)})
 
     return app
 
@@ -1337,7 +1684,23 @@ def _poll_forever(database: Path) -> None:
     # SIRI ne sert qu'une fois, en filet d'un flux GTFS-RT vide. Sans cet état,
     # la boucle le retéléchargeait toutes les 120 secondes.
     siri_tente = False
+    tour = 0
     while True:
+        # Les RER et Transiliens : le SIRI SNCF est la seule source qui les
+        # porte. Le fichier fait ~23 Mo, non compressé : lu toutes les
+        # 2 minutes, c'est 16 Go par jour. Un tour sur trois (6 minutes) suffit
+        # à un retard de RER et divise le trafic par trois.
+        if tour % SIRI_FRANCILIEN_TOURS == 0:
+            try:
+                store_siri_francilien(
+                    database,
+                    database.parent / "timetable.db",
+                    _fetch(SIRI_URL, timeout=120),
+                    datetime.now(UTC),
+                )
+            except Exception:
+                log.exception("temps réel francilien échoué")
+        tour += 1
         try:
             siri_tente = poll_once(
                 database,
@@ -1363,7 +1726,8 @@ def _extract(payload: bytes, folder: Path, names: tuple[str, ...]) -> None:
 
 
 def ensure_referential(data_dir: Path) -> None:
-    from comptagefer.offer import import_stop_names, open_stops
+    from comptagefer.offer import arrets_ferroviaires, import_stop_names, open_stops
+    from comptagefer.rt_francilien import TRANSCO_URL, import_transcodification
     from comptagefer.timetable import import_timetable
 
     stops = data_dir / "stops.db"
@@ -1407,21 +1771,41 @@ def ensure_referential(data_dir: Path) -> None:
                 folder / "stop_times.txt",
                 folder / "calendar_dates.txt",
                 folder / "routes.txt",
+                folder / "calendar.txt",
             )
         if need_transilien:
             _extract(_fetch(TRANSILIEN_URL, timeout=300), transilien_folder, GTFS_FILES)
             # Les gares franciliennes aussi : sans elles, l'usager ne peut ni
             # choisir une gare parisienne, ni faire de géolocalisation. Elles ont
-            # leurs propres `stop_id`, donc rien n'écrase le national.
-            import_stop_names(stops, transilien_folder / "stops.txt")
+            # leurs propres `stop_id`, donc rien n'écrase le national. Seules
+            # les gares ferroviaires entrent : les stations de métro du pôle ne
+            # se comptent pas. Les arrêts `IDFM:` d'un import précédent sont
+            # effacés d'abord, sinon ces stations resteraient dans la recherche.
+            with open_stops(stops) as connection:
+                connection.execute("DELETE FROM stop WHERE stop_id LIKE 'IDFM:%'")
+            import_stop_names(
+                stops,
+                transilien_folder / "stops.txt",
+                garder=arrets_ferroviaires(transilien_folder),
+            )
             import_timetable(
                 importing,
                 transilien_folder / "trips.txt",
                 transilien_folder / "stop_times.txt",
                 transilien_folder / "calendar_dates.txt",
                 transilien_folder / "routes.txt",
+                transilien_folder / "calendar.txt",
             )
+            # La table UIC → arrêt sert au seul temps réel francilien. Son
+            # absence ne bloque pas l'import des horaires : les RER restent
+            # alors « programmé », comme avant.
+            try:
+                import_transcodification(importing, _fetch(TRANSCO_URL, timeout=120))
+            except Exception:
+                logging.getLogger("comptagefer.rt").exception("transcodification IDFM indisponible")
         if need_times or need_transilien:
+            with sqlite3.connect(importing) as connection:
+                connection.execute(f"PRAGMA user_version = {TIMETABLE_VERSION}")
             # Le remplacement n'a lieu qu'une fois, les deux jeux importés. Une
             # interruption entre les deux laisserait une base à moitié
             # francilienne, qu'aucun test ne détecterait ensuite : `timetable.db`
@@ -1439,6 +1823,11 @@ def _timetable_has_transilien(timetable: Path) -> bool:
     change avec la refonte d'une ligne, un préfixe d'exploitant non. Et on
     regarde `circulation`, pas `ligne` : les RER sont 25 routes sur 38, donc
     compter les routes donnerait un faux positif dès qu'une seule est présente.
+
+    Une base d'avant `TIMETABLE_VERSION` a ses trips franciliens mais sans
+    `calendar.txt` ni la ligne : ses RER n'avaient presque aucun jour de
+    circulation, et tous s'appelaient « Transilien ». On réimporte alors le jeu
+    francilien, une seule fois — la version est écrite à la fin de l'import.
     """
     if not timetable.exists():
         return False
@@ -1447,9 +1836,10 @@ def _timetable_has_transilien(timetable: Path) -> bool:
             row = connection.execute(
                 "SELECT 1 FROM circulation WHERE trip_id LIKE 'IDFM:TN:SNCF:%' LIMIT 1"
             ).fetchone()
+            version = connection.execute("PRAGMA user_version").fetchone()[0]
     except sqlite3.Error:
         return False
-    return row is not None
+    return row is not None and version >= TIMETABLE_VERSION
 
 
 def _timetable_has_lignes(timetable: Path) -> bool:
@@ -1507,7 +1897,10 @@ def _admin_list(
     rows: list[dict],
     publication: dict | None = None,
     signalements: list[dict] | None = None,
+    retours_html: str | None = None,
+    onglet: str = "comptages",
 ) -> str:
+    onglet = "retours" if onglet == "retours" else "comptages"
     cards = []
     for row in rows:
         who = escape(row["pseudo"]) if row["pseudo"] else "anonyme"
@@ -1527,6 +1920,10 @@ def _admin_list(
             "<article class='card'>"
             f"<strong>{origin} → {destination}</strong>"
             f"<p>{passengers} voyageurs · {who}</p>{note}"
+            "<form method='get' action='/admin/modifier'>"
+            f"<input type='hidden' name='client_id' value='{client_id}'>"
+            f"<input type='hidden' name='kind' value='{genre}'>"
+            "<button type='submit'>Modifier</button></form>"
             "<form method='post' action='/admin/supprimer'>"
             f"<input type='hidden' name='client_id' value='{client_id}'>"
             f"<input type='hidden' name='kind' value='{genre}'>"
@@ -1534,6 +1931,30 @@ def _admin_list(
             "</form></article>"
         )
     body = "\n".join(cards) or "<p>Aucun comptage.</p>"
+    onglets = (
+        '<nav class="admin-tabs" aria-label="Navigation d’administration">'
+        + (
+            '<a href="/admin" aria-current="page">Comptages</a>'
+            if onglet == "comptages"
+            else '<a href="/admin">Comptages</a>'
+        )
+        + (
+            '<a href="/admin?onglet=retours" aria-current="page">Retours</a>'
+            if onglet == "retours"
+            else '<a href="/admin?onglet=retours">Retours</a>'
+        )
+        + "</nav>"
+    )
+    if onglet == "retours":
+        contenu = retours_html or "<h2>Retours privés</h2><p>Aucun retour.</p>"
+        consigne = ""
+    else:
+        contenu = (
+            _panneau_signalements(signalements or [])
+            + body
+            + ("" if publication is None else _publication_panel(publication))
+        )
+        consigne = "<p>Supprimer retire le comptage de la liste et du CSV.</p>"
     return f"""<!doctype html>
 <html lang="fr"><head>
 <meta charset="utf-8">
@@ -1545,13 +1966,17 @@ def _admin_list(
   .card {{ background: #fff; border-radius: 0.8rem; padding: 0.8rem; margin: 0.6rem 0; }}
   button {{ font: inherit; min-height: 3.2rem; width: 100%; border: 0; border-radius: 0.8rem; background: #8a2b1b; color: #fff; }}
   .signalement {{ background: #fff; border-left: 4px solid #8a2b1b; border-radius: 0.8rem; padding: 0.8rem; margin: 0.6rem 0; }}
+  .admin-tabs {{ display: flex; flex-wrap: wrap; gap: 0.5rem; margin: 1rem 0; }}
+  .admin-tabs a {{ align-items: center; border: 2px solid #1c1915; border-radius: 0.8rem; box-sizing: border-box; color: #1c1915; display: flex; flex: 1 1 10rem; justify-content: center; min-height: 3.2rem; padding: 0.5rem 0.75rem; text-decoration: none; }}
+  .admin-tabs a[aria-current="page"] {{ background: #1c1915; color: #fff; }}
+  .admin-tabs a:focus-visible {{ outline: 3px solid #8a2b1b; outline-offset: 2px; }}
+  .contact-retour {{ overflow-wrap: anywhere; }}
 </style>
 </head><body><main>
   <h1>Admin</h1>
-  <p>Supprimer retire le comptage de la liste et du CSV.</p>
-  {_panneau_signalements(signalements or [])}
-  {body}
-  {"" if publication is None else _publication_panel(publication)}
+  {consigne}
+  {onglets}
+  {contenu}
 </main></body></html>
 """
 
@@ -1622,7 +2047,7 @@ def _publication_panel(publication: dict) -> str:
     )
 
 
-def _materiel(body: dict) -> tuple[str | None, str | None, str | None]:
+def _materiel(body: dict, strict: bool = True) -> tuple[str | None, str | None, str | None]:
     """Le matériel roulant, sa composition, et ce que l'effectif compte.
 
     Les trois vont ensemble : « Z 20500 » seul ne dit rien de l'échelle, et une
@@ -1652,16 +2077,329 @@ def _materiel(body: dict) -> tuple[str | None, str | None, str | None]:
             status_code=422,
             detail="composition et périmètre vont ensemble : l'un sans l'autre n'est pas exploitable",
         )
-    # Une US, c'est une voiture. Demander si l'on a compté une voiture ou la
-    # rame n'a pas de sens, et accepter « UM / voiture » sur une US rendrait
-    # l'effectif indéfini.
-    if composition == "US" and perimetre == "um":
+    # Une US est une rame, pas une voiture : un AGC ou un Regio 2N en US a
+    # plusieurs caisses. On compte toujours la rame entière, donc « um » vaut
+    # pour une US comme pour une rame d'UM.
+    if strict:
+        # Le matériel est une liste fermée (décision 11) : c'est lui qui donne
+        # le nombre de voitures, donc le schéma du comptage par voiture. Un
+        # libellé hors liste rendrait ce schéma incalculable et l'effectif
+        # publié indéchiffrable. Un libellé vide, lui, reste légitime — le
+        # matériel est facultatif, et un relevé sans matériel reste un relevé.
+        brut = str(body.get("materiel") or "")
+        materiel = materiel_module.normaliser(brut)
+        if brut.strip() and materiel is None:
+            raise HTTPException(
+                status_code=422,
+                detail="matériel inconnu : choisissez une formation de la liste",
+            )
+    else:
+        # Le chemin d'édition relit une donnée **existante**, écrite du temps
+        # où le matériel était un texte libre. La refuser parce qu'elle n'est
+        # plus dans la liste ferait perdre le relevé au moment même où on le
+        # corrige, pour une raison qui n'est pas une information fausse. Le
+        # formulaire d'édition propose la liste ; ce repli est pour les lignes
+        # d'avant, et pour elles seulement.
+        materiel = str(body.get("materiel") or "").strip()[:40] or None
+    return materiel or None, composition or None, perimetre or None
+
+
+def _nb_voitures(body: dict, materiel: str | None) -> int | None:
+    """Le nombre de voitures d'une rame dont le matériel n'a pas été choisi.
+
+    C'est le dénominateur qui manquait sans matériel : il donne le schéma du
+    comptage voiture par voiture, comme le ferait une formation. Avec un
+    matériel de la liste, la formation le donne déjà, et un second nombre
+    pourrait la contredire : refusé.
+    """
+    brut = body.get("nb_voitures")
+    if brut in (None, ""):
+        return None
+    if isinstance(brut, str) and brut.strip().isdigit():
+        brut = int(brut.strip())
+    if isinstance(brut, bool) or not isinstance(brut, int) or not 1 <= brut <= materiel_module.VOITURES_MAX:
         raise HTTPException(
             status_code=422,
-            detail="une US est une seule voiture : le périmètre « um » ne s'y applique pas",
+            detail=f"nombre de voitures invalide : de 1 à {materiel_module.VOITURES_MAX}",
         )
-    materiel = str(body.get("materiel") or "").strip()[:40]
-    return materiel or None, composition or None, perimetre or None
+    if materiel_module.formation(materiel) is not None:
+        raise HTTPException(status_code=422, detail="le matériel donne déjà le nombre de voitures")
+    return brut
+
+
+def _representativite(body: dict, partiel: bool) -> str | None:
+    """Ce que valent les voitures comptées face aux autres, pour un comptage partiel.
+
+    Exigée quand des voitures d'une rame comptée sont passées : sans elle,
+    l'effectif des voitures vues ne se rapporte pas au train. Refusée quand
+    toutes les voitures sont comptées : il n'y a plus d'« autres voitures ».
+    """
+    representativite = str(body.get("representativite") or "").strip().lower() or None
+    if representativite is not None and representativite not in REPRESENTATIVITES:
+        raise HTTPException(
+            status_code=422,
+            detail="représentativité inconnue : representative, moins ou plus",
+        )
+    if partiel and representativite is None:
+        raise HTTPException(
+            status_code=422,
+            detail="des voitures non comptées : dites si les voitures comptées sont représentatives",
+        )
+    if not partiel and representativite is not None:
+        raise HTTPException(
+            status_code=422,
+            detail="la représentativité se dit d'un comptage partiel, voiture par voiture",
+        )
+    return representativite
+
+
+def _liste(brut: object, champs: tuple[str, ...], nom: str) -> list[dict] | None:
+    """Une liste d'objets à champs entiers, ou `None` si elle est absente.
+
+    `None` et `[]` sont la même chose : un parcours qui n'a rien à détailler.
+    Le reste est refusé en 422 plutôt que normalisé — une chaîne `"180"` ou un
+    booléen qui se glisse dans un effectif est une donnée fausse qui
+    s'écrirait sans bruit.
+    """
+    if brut in (None, "", []):
+        return None
+    if not isinstance(brut, list):
+        raise HTTPException(status_code=422, detail=f"{nom} invalide")
+    propre = []
+    for item in brut:
+        if not isinstance(item, dict):
+            raise HTTPException(status_code=422, detail=f"{nom} invalide")
+        valeur = {}
+        for champ in champs:
+            raw = item.get(champ)
+            if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+                raise HTTPException(status_code=422, detail=f"{nom} : {champ} doit être un entier positif")
+            valeur[champ] = raw
+        propre.append(valeur)
+    return propre
+
+
+def _repartition(
+    body: dict,
+    materiel: str | None,
+    composition: str | None,
+    perimetre: str | None,
+    nb_voitures: int | None = None,
+) -> tuple[str | None, str | None, bool]:
+    """Les deux répartitions du comptage, validées, en JSON — ou rien.
+
+    Rend `(voitures, rames, partiel)`. `partiel` dit qu'au moins une voiture
+    d'une rame comptée a été passée : l'appelant exige alors la
+    représentativité. Les deux listes viennent dans l'ordre des deux colonnes de `saisie` : les
+    deux listes se ressemblent assez pour qu'un ordre implicite se perde, et
+    les intervertir écrirait la répartition par rame dans la colonne des
+    voitures sans qu'aucune contrainte ne s'en aperçoive.
+
+    `passengers` reste le **total** : ces listes le détaillent, elles ne le
+    remplacent pas. Elles portent aussi la sélection des rames comptées : une
+    UM3 dont on n'a compté que les rames 2 et 3 a deux entrées, et c'est la
+    donnée, pas une déduction.
+
+    Les refus sont là où la donnée deviendrait fausse : une liste qui ne somme
+    pas au total, deux fois la même rame ou la même voiture, un indice de rame
+    au-delà de la composition. Une voiture absente d'une rame comptée est une
+    voiture **passée**, pas une voiture vide : une voiture vide comptée porte
+    zéro, et les deux observations restent distinctes.
+    """
+    rames = _liste(body.get("rames"), ("rame", "passengers"), "rames")
+    voitures = _liste(body.get("voitures"), ("rame", "position", "passengers"), "voitures")
+    if rames is None and voitures is None:
+        return None, None, False
+    if composition is None:
+        raise HTTPException(
+            status_code=422,
+            detail="une répartition par rame demande la composition de la rame",
+        )
+    nombre = COMPOSITIONS[composition]
+    total = body.get("passengers")
+    if rames is not None and voitures is None:
+        # Le périmètre dit ce que compte **chaque valeur**. Quand les deux
+        # niveaux coexistent, c'est le plus fin qui commande : les rames sont
+        # alors un agrégat, et le périmètre est celui des voitures.
+        if perimetre != "um":
+            raise HTTPException(
+                status_code=422,
+                detail="une répartition par rame se dit avec le périmètre « um »",
+            )
+        vues: set[int] = set()
+        for item in rames:
+            if not 1 <= item["rame"] <= nombre:
+                raise HTTPException(status_code=422, detail="indice de rame hors composition")
+            if item["rame"] in vues:
+                raise HTTPException(status_code=422, detail="deux fois la même rame")
+            vues.add(item["rame"])
+        if isinstance(total, int) and sum(item["passengers"] for item in rames) != total:
+            raise HTTPException(status_code=422, detail="la somme des rames ne fait pas le total du comptage")
+    if voitures is not None:
+        if perimetre != "voiture":
+            raise HTTPException(
+                status_code=422,
+                detail="une répartition par voiture se dit avec le périmètre « voiture »",
+            )
+        formation = materiel_module.formation(materiel)
+        if formation is not None:
+            taille = formation.voitures
+        elif materiel is None and nb_voitures is not None:
+            taille = nb_voitures
+        elif materiel is None:
+            raise HTTPException(
+                status_code=422,
+                detail="une répartition par voiture demande le matériel roulant ou le nombre de voitures",
+            )
+        else:
+            raise HTTPException(status_code=422, detail="matériel inconnu : choisissez une formation de la liste")
+        positions: dict[int, set[int]] = {}
+        for item in voitures:
+            if not 1 <= item["rame"] <= nombre:
+                raise HTTPException(status_code=422, detail="indice de rame hors composition")
+            if not 1 <= item["position"] <= taille:
+                raise HTTPException(status_code=422, detail="position de voiture hors de la formation")
+            vues = positions.setdefault(item["rame"], set())
+            if item["position"] in vues:
+                raise HTTPException(status_code=422, detail="deux fois la même voiture")
+            vues.add(item["position"])
+        partiel = any(vues != set(range(1, taille + 1)) for vues in positions.values())
+        if isinstance(total, int) and sum(item["passengers"] for item in voitures) != total:
+            raise HTTPException(status_code=422, detail="la somme des voitures ne fait pas le total du comptage")
+        if rames is not None:
+            annonces = {item["rame"]: item["passengers"] for item in rames}
+            for rame in positions:
+                somme = sum(item["passengers"] for item in voitures if item["rame"] == rame)
+                if annonces.get(rame) != somme:
+                    raise HTTPException(
+                        status_code=422,
+                        detail="la somme des voitures d'une rame ne fait pas son effectif",
+                    )
+    return (
+        json.dumps(voitures, ensure_ascii=False) if voitures is not None else None,
+        json.dumps(rames, ensure_ascii=False) if rames is not None else None,
+        voitures is not None and partiel,
+    )
+
+
+def _timestamp_aware(value: object, *, assume_utc: bool = False) -> datetime | None:
+    """Parse un ISO 8601 avec fuseau ; les dates historiques n'acceptent pas de naive."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if moment.tzinfo is None or moment.utcoffset() is None:
+        if not assume_utc:
+            return None
+        moment = moment.replace(tzinfo=UTC)
+    return moment.astimezone(UTC)
+
+
+def _maintenant_utc() -> datetime:
+    return datetime.now(UTC)
+
+
+def _bornes_jour(jour: str) -> tuple[datetime, datetime]:
+    """Minuit à minuit, heure de Paris, pour une journée des 15 derniers jours.
+
+    La journée est bornée à maintenant : la partie à venir d'aujourd'hui n'a
+    pas encore roulé, on ne la compte pas. Un jour hors borne est une 422.
+    """
+    try:
+        date = datetime.strptime(jour, "%Y-%m-%d").date()
+    except ValueError as ex:
+        raise HTTPException(status_code=422, detail="`jour` doit être une date AAAA-MM-JJ") from ex
+    debut = datetime(date.year, date.month, date.day, tzinfo=PARIS_TZ)
+    fin = datetime.combine(date + timedelta(days=1), datetime.min.time(), tzinfo=PARIS_TZ)
+    maintenant = _maintenant_utc()
+    if fin <= maintenant - HISTORIQUE_MAX or debut > maintenant:
+        raise HTTPException(
+            status_code=422,
+            detail="la date historique doit être comprise dans les 15 derniers jours",
+        )
+    return debut, fin
+
+
+def _verifier_borne_historique(observed_at: datetime) -> None:
+    maintenant = _maintenant_utc()
+    if not maintenant - HISTORIQUE_MAX <= observed_at <= maintenant:
+        raise HTTPException(
+            status_code=422,
+            detail="la date historique doit être comprise dans les 15 derniers jours",
+        )
+
+
+def _trip_historique(
+    timetable: Path | None,
+    stops_database: Path | None,
+    origin: str,
+    destination: str,
+    trip_id: object,
+    observed_at: datetime,
+) -> dict:
+    """Retrouve la circulation théorique exacte pour cette date et cette desserte."""
+    if timetable is None or not Path(timetable).exists() or not isinstance(trip_id, str):
+        raise HTTPException(status_code=422, detail="circulation historique invalide")
+    offers = listed_trips(
+        Path(timetable),
+        Path(timetable).with_name("rt.db"),
+        origin,
+        destination,
+        observed_at,
+        stops_database=stops_database,
+        historical=True,
+    )
+    match = next(
+        (
+            item
+            for item in offers
+            if item.get("trip_id") == trip_id
+            and _timestamp_aware(item.get("departure_time")) == observed_at
+        ),
+        None,
+    )
+    if match is None:
+        raise HTTPException(
+            status_code=422,
+            detail="ce train ne dessert pas cette origine-destination à cette date",
+        )
+    return match
+
+
+def _photo_historique(train: dict | None) -> dict:
+    """Photo théorique reconstruite, sans état ni retard de temps réel."""
+
+    def inconnue(item: object) -> dict | None:
+        if not isinstance(item, dict):
+            return None
+        return {
+            "trip_id": item.get("trip_id"),
+            "kind": item.get("kind"),
+            "departure_time": item.get("departure_time"),
+            "status": None,
+            "delay_seconds": None,
+            "etat": "inconnu",
+        }
+
+    if train is None:
+        return {
+            "source": "offre théorique",
+            "courant": None,
+            "precedent": None,
+            "precedent_meme_type": None,
+            "suivant": None,
+            "suivant_meme_type": None,
+        }
+    return {
+        "source": "offre théorique",
+        "courant": inconnue(train),
+        "precedent": inconnue(train.get("precedent")),
+        "precedent_meme_type": inconnue(train.get("precedent_meme_type")),
+        "suivant": inconnue(train.get("suivant")),
+        "suivant_meme_type": inconnue(train.get("suivant_meme_type")),
+    }
 
 
 def _save_saisie(
@@ -1677,6 +2415,13 @@ def _save_saisie(
     destination = str(body.get("destination_stop_id") or "")
     if not client_id or not origin or not destination:
         raise HTTPException(status_code=422, detail="origine, destination et jeton requis")
+    if kind == "missing":
+        noms = _noms_des_stops(stops_database, [origin, destination])
+        origin_name = noms.get(origin)
+        destination_name = noms.get(destination)
+    else:
+        origin_name = (body.get("origin_name") or "")[:80] or None
+        destination_name = (body.get("destination_name") or "")[:80] or None
     passengers = body.get("passengers")
     reliability = body.get("reliability")
     if kind == "serpent":
@@ -1696,17 +2441,53 @@ def _save_saisie(
     seats_free = _indicator(body.get("seats_free"))
     imbalance = _indicator(body.get("imbalance"))
     materiel, composition, perimetre = _materiel(body)
-    snapshot = body.get("snapshot")
+    # La répartition ne s'applique qu'au comptage : un serpent se lit arrêt par
+    # arrêt dans `legs`, et un train signalé n'a pas d'effectif du tout.
+    nb_voitures = _nb_voitures(body, materiel) if kind == "count" else None
+    voitures_text, rames_text, partiel = (
+        _repartition(body, materiel, composition, perimetre, nb_voitures) if kind == "count" else (None, None, False)
+    )
+    representativite = _representativite(body, partiel) if kind == "count" else None
+    is_historical = body.get("is_historical", False)
+    if not isinstance(is_historical, bool):
+        raise HTTPException(status_code=422, detail="indicateur historique invalide")
+    train = None
+    if is_historical:
+        observed_at = _timestamp_aware(body.get("observed_at"))
+        if observed_at is None:
+            raise HTTPException(status_code=422, detail="`observed_at` doit être un ISO avec fuseau")
+        _verifier_borne_historique(observed_at)
+        if kind in {"count", "serpent"}:
+            train = _trip_historique(
+                timetable, stops_database, origin, destination, body.get("trip_id"), observed_at
+            )
+            snapshot = _photo_historique(train)
+            trip_id = train["trip_id"]
+        else:
+            snapshot = _photo_historique(None)
+            trip_id = None
+    else:
+        observed_at = _maintenant_utc()
+        snapshot = body.get("snapshot")
+        trip_id = body.get("trip_id")
     snapshot_text = json.dumps(snapshot, ensure_ascii=False) if snapshot is not None else None
     if snapshot_text and len(snapshot_text) > 20_000:
         snapshot_text = None
-    trajet_text = _freeze_trajet(timetable, stops_database, body)
+    body_trajet = {**body, "trip_id": trip_id}
+    if train is not None:
+        body_trajet["service_date"] = train["service_date"]
+    trajet_text = _freeze_trajet(
+        timetable,
+        stops_database,
+        body_trajet,
+        observed_at=observed_at if is_historical else None,
+    )
     with sqlite3.connect(database) as connection:
         existing = connection.execute(
             "SELECT client_id, kind FROM saisie WHERE client_id = ? AND kind = ?",
             (client_id, kind),
         ).fetchone()
-        # Le doublon ne vaut que s'il est du même genre. Un « train signalé »
+        # Le doublon ne vaut que s'il est du même genre. Un « train signalé manquant »
         # consomme le jeton du navigateur, et le comptage réel qui suit
         # arrive avec le même : le rejeter ici perdait le comptage sans rien
         # dire, pendant que l'écran affichait « c'est noté ».
@@ -1719,22 +2500,30 @@ def _save_saisie(
         # navigateur, tous deux comptés au score.
         if existing and existing[1] == kind:
             return {"client_id": existing[0], "kind": existing[1], "stored": False}
-        connection.execute(
+        # Le `SELECT` ci-dessus ne suffit pas : deux envois du même payload
+        # peuvent passer le contrôle en même temps (la file hors ligne se vide
+        # à l'événement `online` et au chargement de la page). Le second
+        # levait alors `IntegrityError`, donc un 500, et le navigateur gardait
+        # en file un comptage déjà écrit. La clé primaire tranche : un conflit
+        # est un doublon, rendu comme tel.
+        cursor = connection.execute(
             """
             INSERT INTO saisie (
                 client_id, origin_stop_id, destination_stop_id, origin_name, destination_name, trip_id,
                 passengers, reliability, pseudo, comment, standing, seats_free, imbalance,
-                materiel, composition, perimetre, snapshot, legs, trajet, kind, created_at, compte_id
+                materiel, composition, perimetre, snapshot, legs, trajet, voitures, rames, kind, created_at,
+                compte_id, is_historical, observed_at, nb_voitures, representativite
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (client_id, kind) DO NOTHING
             """,
             (
                 client_id,
                 origin,
                 destination,
-                (body.get("origin_name") or "")[:80] or None,
-                (body.get("destination_name") or "")[:80] or None,
-                body.get("trip_id"),
+                origin_name,
+                destination_name,
+                trip_id,
                 passengers if kind in {"count", "serpent"} else None,
                 reliability if kind in {"count", "serpent"} else None,
                 (body.get("pseudo") or "")[:40] or None,
@@ -1748,11 +2537,19 @@ def _save_saisie(
                 snapshot_text,
                 legs_text,
                 trajet_text,
+                voitures_text,
+                rames_text,
                 kind,
-                datetime.now(UTC).isoformat(),
+                _maintenant_utc().isoformat(),
                 compte_id,
+                int(is_historical),
+                observed_at.isoformat(),
+                nb_voitures,
+                representativite,
             ),
         )
+        if cursor.rowcount == 0:
+            return {"client_id": client_id, "kind": kind, "stored": False}
     return {"client_id": client_id, "kind": kind, "stored": True}
 
 
@@ -1760,6 +2557,7 @@ def _freeze_trajet(
     timetable: Path | None,
     stops_database: Path | None,
     body: dict,
+    observed_at: datetime | None = None,
 ) -> str | None:
     """Le trajet complet du train, figé au moment du comptage.
 
@@ -1775,7 +2573,7 @@ def _freeze_trajet(
     copie, on ne peut pas distinguer « on l'a compté avant le rechargement » de
     « on l'a compté après ».
 
-    Un « train signalé » n'a pas de trajet : c'est un doute sur une ligne, pas
+    Un « train signalé manquant » n'a pas de trajet : c'est un doute sur une ligne, pas une charge mesurée.
     une observation, donc rien à figer. Sans `trip_id` non plus : on ne sait
     pas quel train on a compté, et deviner serait fabriquer de la donnée.
     """
@@ -1787,16 +2585,16 @@ def _freeze_trajet(
     arrets = trip_stops_all(timetable, trip_id, stops_database)
     if len(arrets) < 2:
         return None
-    return json.dumps(
-        {
-            "trip_id": trip_id,
-            "arrets": [
-                {"stop_id": item["stop_id"], "name": item["name"], "depart_sec": item["depart_sec"]}
-                for item in arrets
-            ],
-        },
-        ensure_ascii=False,
-    )
+    trajet = {
+        "trip_id": trip_id,
+        "arrets": [
+            {"stop_id": item["stop_id"], "name": item["name"], "depart_sec": item["depart_sec"]}
+            for item in arrets
+        ],
+    }
+    if observed_at is not None:
+        trajet["service_date"] = body["service_date"]
+    return json.dumps(trajet, ensure_ascii=False)
 
 
 def _clean_legs(value: object) -> str:
@@ -1839,6 +2637,171 @@ def _indicator(value: object) -> int | None:
     return value
 
 
+def _edition_values(body: dict, kind: str, frozen_legs: str | None = None) -> dict[str, object]:
+    """Valider les seules colonnes qu'un relevé peut modifier."""
+    if kind not in {"count", "serpent", "missing"}:
+        raise HTTPException(status_code=422, detail="genre de relevé invalide")
+    values: dict[str, object] = {
+        "pseudo": (str(body.get("pseudo") or "")[:40] or None),
+        "comment": (str(body.get("comment") or "")[:280] or None),
+    }
+    if kind == "missing":
+        return values
+    def entier(nom: str, min_: int, max_: int | None = None) -> int:
+        raw = body.get(nom)
+        try:
+            parsed = int(str(raw))
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=422, detail=f"{nom} invalide") from None
+        if str(parsed) != str(raw).strip() or parsed < min_ or (max_ is not None and parsed > max_):
+            raise HTTPException(status_code=422, detail=f"{nom} invalide")
+        return parsed
+    if kind == "serpent":
+        try:
+            legs_body = body.get("legs")
+            if legs_body is None and frozen_legs:
+                legs_body = json.loads(frozen_legs)
+                for index, leg in enumerate(legs_body):
+                    names = ("onboard",) if index == 0 else ("boarded", "alighted", "standing", "seats_free", "imbalance")
+                    for name in names:
+                        raw = body.get(f"legs_{index}_{name}")
+                        if raw is None:
+                            continue
+                        if raw == "" and name in {"alighted", "standing", "seats_free", "imbalance"}:
+                            leg[name] = None
+                        else:
+                            leg[name] = int(str(raw))
+            elif isinstance(legs_body, str):
+                legs_body = json.loads(legs_body)
+            if isinstance(legs_body, list):
+                for leg in legs_body:
+                    if isinstance(leg, dict) and any(
+                        isinstance(leg.get(key), bool)
+                        for key in ("onboard", "boarded", "alighted", "standing", "seats_free", "imbalance")
+                    ):
+                        raise HTTPException(status_code=422, detail="valeur entière invalide")
+            legs_text = _clean_legs(legs_body)
+        except (json.JSONDecodeError, TypeError, ValueError):
+            raise HTTPException(status_code=422, detail="serpent invalide") from None
+        cleaned_legs = json.loads(legs_text)
+        if frozen_legs:
+            original_legs = json.loads(frozen_legs)
+            identity = lambda leg: (leg.get("stop_id"), leg.get("stop_name", ""))
+            if [identity(leg) for leg in cleaned_legs] != [identity(leg) for leg in original_legs]:
+                raise HTTPException(status_code=422, detail="les arrêts du trajet ne sont pas modifiables")
+        values["legs"] = legs_text
+        values["passengers"] = cleaned_legs[0]["onboard"]
+        values["reliability"] = entier("reliability", 0, 100)
+    else:
+        values["passengers"] = entier("passengers", 0)
+        values["reliability"] = entier("reliability", 0, 100)
+    for nom in ("standing", "seats_free", "imbalance"):
+        raw = body.get(nom)
+        if raw in (None, ""):
+            values[nom] = None
+        else:
+            try:
+                parsed = int(str(raw))
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=422, detail=f"{nom} invalide") from None
+            if str(parsed) != str(raw).strip():
+                raise HTTPException(status_code=422, detail=f"{nom} invalide")
+            values[nom] = _indicator(parsed)
+    materiel, composition, perimetre = _materiel(body, strict=False)
+    values.update(materiel=materiel, composition=composition, perimetre=perimetre)
+    return values
+
+
+_EDITION_CSS = """
+  .edition { max-width: 40rem; }
+  .edition label { display: block; margin: 0.9rem 0; }
+  .edition input:not([type="hidden"]), .edition select, .edition textarea {
+    display: block; width: 100%; min-height: 2.8rem; font: inherit;
+    border: 1px solid var(--bord); border-radius: 0.5rem; padding: 0.5rem;
+  }
+  .edition textarea { min-height: 6rem; }
+  .edition fieldset { min-width: 0; margin: 1rem 0; border: 1px solid var(--bord); }
+  .edition button { font: inherit; padding: 0.7rem 1rem; cursor: pointer; }
+"""
+
+
+def _edition_page(row: dict, admin: bool = False) -> str:
+    """Formulaire d'édition : seules les données de comptage sont éditables."""
+    action = "/admin/modifier" if admin else "/compte/modifier"
+    inputs = []
+    champs = [("pseudo", "Pseudo"), ("comment", "Commentaire")]
+    if row.get("kind") != "missing":
+        if row.get("kind") == "count":
+            champs.append(("passengers", "Effectif"))
+        champs.extend((("reliability", "Fiabilité (%)"), ("standing", "Voyageurs debout (%)"),
+                       ("seats_free", "Places libres (%)"), ("imbalance", "Déséquilibre (%)"),
+                       ("materiel", "Matériel"), ("composition", "Composition"),
+                       ("perimetre", "Périmètre")))
+    for name, label in champs:
+        value = "" if row.get(name) is None else str(row[name])
+        if name == "comment":
+            inputs.append(f'<label>{escape(label)}<textarea name="comment" maxlength="280">{escape(value)}</textarea></label>')
+        elif name == "composition":
+            inputs.append(_edition_select(name, label, value, ("US", "UM2", "UM3")))
+        elif name == "perimetre":
+            inputs.append(_edition_select(name, label, value, ("voiture", "um")))
+        elif name == "materiel":
+            # Le matériel est une liste fermée, mais une ligne écrite avant la
+            # phase 10 porte encore un texte libre. On la garde sélectionnable
+            # plutôt que de la faire disparaître : corriger un relevé ne doit
+            # pas effacer ce qu'on n'a pas touché.
+            options = list(materiel_module.libelles())
+            if value and value not in options:
+                options.append(value)
+            inputs.append(_edition_select(name, label, value, tuple(options)))
+        else:
+            maxlen = ' maxlength="40"' if name in {"pseudo", "materiel"} else ""
+            maximum = ' max="100"' if name in {"reliability", "standing", "seats_free", "imbalance"} else ""
+            numeric = name in {"passengers", "reliability", "standing", "seats_free", "imbalance"}
+            inputs.append(f'<label>{escape(label)}<input name="{name}" value="{escape(value)}"'
+                          + (' type="number" min="0"' if numeric else ' type="text"') + maximum + maxlen
+                          + (' required' if name in {"passengers", "reliability"} else '') + '></label>')
+    if row.get("kind") == "serpent":
+        legs = json.loads(row.get("legs") or "[]")
+        inputs.append('<fieldset><legend>Comptage par arrêt</legend>')
+        for index, leg in enumerate(legs):
+            nom = escape(str(leg.get("stop_name") or leg.get("stop_id") or f"Arrêt {index + 1}"))
+            inputs.append(f'<section><h2>{nom}</h2><p>{nom} · arrêt inchangé</p>')
+            keys = (("onboard", "Voyageurs à bord", None),) if index == 0 else (
+                ("boarded", "Montées", "voyageurs"), ("alighted", "Descentes", "voyageurs"),
+                ("standing", "Voyageurs debout", "%"), ("seats_free", "Places libres", "%"),
+                ("imbalance", "Déséquilibre", "%"),
+            )
+            for name, label, unit in keys:
+                value = "" if leg.get(name) is None else str(leg[name])
+                maxval = ' max="100"' if name in {"standing", "seats_free", "imbalance"} else ""
+                inputs.append(f'<label>{label}' + (f' ({unit})' if unit else '')
+                              + f'<input type="number" min="0"{maxval} name="legs_{index}_{name}" value="{escape(value)}"'
+                              + (' required' if name in {"onboard", "boarded"} else '') + '></label>')
+            inputs.append('</section>')
+        inputs.append('</fieldset>')
+    key = (f'<input type="hidden" name="client_id" value="{escape(str(row["client_id"]))}">'
+           f'<input type="hidden" name="kind" value="{escape(str(row["kind"]))}">')
+    origin = escape(str(row.get("origin_name") or row.get("origin_stop_id") or ""))
+    destination = escape(str(row.get("destination_name") or row.get("destination_stop_id") or ""))
+    return (f'<h1>Modifier le relevé : {origin} → {destination}</h1>'
+            f'<p>Trajet, train, contexte figé et date de création ne sont pas modifiables.</p>'
+            f'<form class="edition" method="post" action="{action}">{key}' + "".join(inputs)
+            + '<button type="submit">Enregistrer</button></form>'
+            + f'<a href="{("/admin" if admin else "/compte")}">Annuler</a>')
+
+
+def _edition_select(name: str, label: str, value: str, options: tuple[str, ...]) -> str:
+    """Un `<select>` fermé. Les options sont échappées : elles viennent d'une
+    liste en dur sauf le matériel, dont une ligne ancienne peut porter
+    n'importe quoi — et un `<option value="<script>">` s'exécute."""
+    choices = ''.join(
+        f'<option value="{escape(option)}"{" selected" if value == option else ""}>{escape(option)}</option>'
+        for option in options
+    )
+    return f'<label>{escape(label)}<select name="{name}"><option value="">Non renseigné</option>{choices}</select></label>'
+
+
 # Les colonnes de `saisie`, dans l'ordre où `_ligne_saisie` les rend. La
 # requête est écrite une fois, ici : la dupliquer pour ajouter un filtre
 # ferait diverger les deux listes au prochain changement de schéma, et le
@@ -1848,7 +2811,8 @@ _COLONNES_SAISIE = """
             SELECT client_id, origin_stop_id, destination_stop_id, origin_name, destination_name,
                    trip_id, passengers, reliability, pseudo, comment, standing, seats_free, imbalance,
                    materiel, composition, perimetre,
-                   snapshot, kind, created_at, legs, trajet
+                   snapshot, kind, created_at, legs, trajet, voitures, rames, is_historical, observed_at,
+                   nb_voitures, representativite
             FROM saisie
 """
 
@@ -1862,8 +2826,8 @@ def _saisie_par_cle(database: Path, client_id: str, kind: str) -> dict | None:
     `kind` afficherait un serpent sous l'identité d'un comptage unique — ou
     l'inverse, selon la ligne que SQLite rend en premier.
 
-    Les deux paramètres viennent de l'URL, donc ils sont des données client
-    au sens de `docs/regles.md` § 1 : ils sont liés en paramètres, jamais
+    Les deux paramètres viennent de l'URL, donc ils sont des données client :
+    ils sont liés en paramètres, jamais
     concaténés dans la chaîne SQL. La ligne du `SELECT` est reprise de
     `_COLONNES_SAISIE` pour que la page détail ne puisse pas afficher un
     champ de moins que la liste — c'est le même motif que `_ligne_saisie`.
@@ -1895,7 +2859,12 @@ def _lien_releve(row: dict) -> str:
     )
 
 
-def _releve_page(database: Path, client_id: str, kind: str) -> str:
+def _releve_page(
+    database: Path,
+    client_id: str,
+    kind: str,
+    stops_database: Path | None = None,
+) -> str:
     """Un comptage, tout entier, sur une page qui se partage.
 
     La liste des comptages est un résumé : elle compare des relevés, donc
@@ -1921,31 +2890,60 @@ def _releve_page(database: Path, client_id: str, kind: str) -> str:
             "Il a pu être supprimé depuis qu'il a été copié, "
             "ou le lien a été tronqué.",
         )
+    row = _avec_noms_od(stops_database, [row])[0]
     titre = "Train signalé" if row["kind"] == "missing" else "Comptage"
     # Chaque fait est dans une ligne `dt`/`dd` : une liste de couples
     # nom/valeur se lit en descendant la colonne, ce qu'un `<p>` libre ne
     # garantit pas — deux paragraphes qui se suivent se lisent comme une
     # phrase.
-    faits = [
-        ("Date", _date_fr(row.get("created_at"))),
-        ("Trajet", f"{row.get('origin_name') or '—'} → {row.get('destination_name') or '—'}"),
-        ("Mode", _mode_texte(row.get("kind"))),
-        (
-            "Effectif",
-            "sans effectif" if row.get("passengers") is None else f"{row['passengers']} voyageurs",
-        ),
-        ("Fiabilité", _fiabilite_texte(row) or "—"),
-        ("Par", escape(row["pseudo"]) if row.get("pseudo") else "anonyme"),
-    ]
+    faits = []
+    if row.get("is_historical"):
+        faits.extend(
+            [
+                ("Train observé", _date_fr(row.get("observed_at"))),
+                ("Saisie effectuée le", _date_fr(row.get("created_at"))),
+            ]
+        )
+    else:
+        faits.append(("Date", _date_fr(row.get("created_at"))))
+    faits.extend(
+        [
+            ("Trajet", _od_texte(row)),
+            ("Mode", _mode_texte(row.get("kind"))),
+            (
+                "Effectif",
+                "sans effectif" if row.get("passengers") is None else f"{row['passengers']} voyageurs",
+            ),
+            ("Fiabilité", _fiabilite_texte(row) or "—"),
+            ("Par", escape(row["pseudo"]) if row.get("pseudo") else "anonyme"),
+        ]
+    )
     materiel = _materiel_texte(row)
     if materiel:
         faits.append(("Matériel", materiel))
+    repartition = _repartition_texte(row)
+    if repartition:
+        faits.append(("Répartition", repartition))
     legs = _legs_text(row.get("legs"))
     if legs:
         faits.append(("Serpent", legs))
-    photo = _photo_phrase(row)
+    parcours = _trajet_text(row.get("trajet"))
+    if parcours:
+        faits.append(("Gares du parcours", parcours))
+    photo = (
+        "Offre théorique uniquement ; aucun train n'a été retenu."
+        if row.get("is_historical") and row.get("kind") == "missing"
+        else _photo_detail(row)
+    )
     if photo:
-        faits.append(("Temps réel au moment du comptage", escape(photo)))
+        faits.append(
+            (
+                "Temps réel inconnu · offre théorique"
+                if row.get("is_historical")
+                else "Temps réel au moment du comptage",
+                photo,
+            )
+        )
     commentaire = (row.get("comment") or "").strip()
     if commentaire:
         faits.append(("Commentaire", escape(commentaire)))
@@ -1973,6 +2971,19 @@ def _releve_page(database: Path, client_id: str, kind: str) -> str:
                 letter-spacing: 0.04em; padding-top: 0.35rem; }
   dl.faits dd { margin: 0; padding: 0.35rem 0; border-bottom: 1px solid #e6e0d5; }
   dl.faits dd:last-of-type { border-bottom: 0; }
+  /* Les gares du parcours : une liste numérotée de l'ordre du train, pas
+     des paragraphes — l'ordre EST l'information, et une suite de lignes
+     de même niveau se lit comme une suite de phrases. L'heure est à côté,
+     en gris, plus petite : elle qualifie la gare, elle ne la remplace
+     pas. */
+  ol.parcours { margin: 0; padding-left: 1.4rem; font-size: 0.95rem; }
+  ol.parcours li { margin: 0.1rem 0; }
+  ol.parcours .heure { color: var(--gris); font-size: 0.85rem; }
+  /* La répartition : une ligne par rame, et les valeurs des voitures dans
+     l'ordre du comptage — l'ordre EST l'information, une rame se lit de la
+     tête à la queue. */
+  ul.repartition { margin: 0; padding-left: 1.2rem; font-size: 0.95rem; }
+  ul.repartition li { margin: 0.1rem 0; }
   @media (min-width: 48rem) {
     /* Deux colonnes nom/valeur dès qu'il y a de la place : une fiche se lit
        en descendant, et une colonne de 72 rem laisserait la moitié de
@@ -2056,9 +3067,7 @@ def _gare_page(database: Path, stops_database: Path, stop_id: str) -> str:
     devine pas un nom.
     """
     if not stop_id:
-        return _plain_reading_page(
-            "Quelle gare ?", _link("/rechercher", "Rechercher une gare ou une ligne")
-        )
+        return _plain_reading_page("Quelle gare ?", _link("/comptages", "Voir les comptages"))
     nom = _nom_de_gare(stops_database, stop_id)
     if nom is None:
         return _plain_reading_page(
@@ -2066,7 +3075,7 @@ def _gare_page(database: Path, stops_database: Path, stop_id: str) -> str:
             "Les gares viennent du GTFS national. "
             "Un identifiant qui n'y est pas n'ouvre aucune page de comptages.",
         )
-    rows = _saisies_de_gare(database, stops_database, stop_id)
+    rows = _avec_noms_od(stops_database, _saisies_de_gare(database, stops_database, stop_id))
     if rows:
         # Le lien `/comptages` garde le corridor entier dans l'URL, donc la
         # page se partage et se marque. `/gare` n'a pas besoin d'être
@@ -2091,14 +3100,6 @@ def _gare_page(database: Path, stops_database: Path, stop_id: str) -> str:
     return chrome(
         nom,
         contenu,
-        actif="/rechercher",
-        extra_css="""
-  /* Un nom de gare qui part la recherche : sans cela, le lecteur cherche
-     « Lyon », lit « Lyon Part-Dieu » en noir sur fond crème, et ne voit pas
-     que ce mot est une destination. */
-  ul.stops a { display: block; color: var(--encre); text-decoration: none; }
-  ul.stops a:hover, ul.stops a:focus-visible { text-decoration: underline; }
-""",
     )
 
 
@@ -2165,6 +3166,12 @@ def _ligne_saisie(row) -> dict:
         "created_at": row[18],
         "legs": json.loads(row[19]) if row[19] else None,
         "trajet": json.loads(row[20]) if row[20] else None,
+        "voitures": json.loads(row[21]) if row[21] else None,
+        "rames": json.loads(row[22]) if row[22] else None,
+        "is_historical": bool(row[23]),
+        "observed_at": row[24],
+        "nb_voitures": row[25],
+        "representativite": row[26],
     }
 
 
@@ -2181,7 +3188,11 @@ def _list_saisies(database: Path) -> list[dict]:
 
 
 def _saisies_filtrees(
-    database: Path, filtres: "Filtres", trips: frozenset[str] = frozenset()
+    database: Path,
+    filtres: "Filtres",
+    trips: frozenset[str] = frozenset(),
+    gares: frozenset[str] = frozenset(),
+    gares2: frozenset[str] = frozenset(),
 ) -> tuple[list[dict], int]:
     """Les relevés qui passent le filtre, et combien ils sont au total.
 
@@ -2195,8 +3206,9 @@ def _saisies_filtrees(
     table des clés entre la requête et `_trier`, et les deux finitont par
     divergir — ce que le tri a déjà payé une fois dans cette PR.
     """
-    where, params = conditions(filtres, trips)
+    where, params = conditions(filtres, trips, gares, gares2)
     with sqlite3.connect(database) as connection:
+        enregistrer_fonctions(connection)
         total = connection.execute(
             f"SELECT COUNT(*) FROM saisie WHERE {where}" if where else "SELECT COUNT(*) FROM saisie",
             params,
@@ -2222,6 +3234,50 @@ def _legs_text(legs: object) -> str:
             alighted = "non comptées" if leg.get("alighted") is None else leg.get("alighted")
             lines.append(f"<li>{name} : {leg.get('boarded')} montées, {alighted} descentes</li>")
     return "<ul>" + "".join(lines) + "</ul>" if lines else ""
+
+
+def _heure_texte(seconds: object) -> str:
+    """Une heure GTFS (`seconds` depuis minuit) en `HH:MM`, ou vide.
+
+    Le GTFS autorise 25:00 pour un passage après minuit. L'heure affichée
+    est donc réduite modulo 24 h : « 25:30 » veut dire 1 h 30 le lendemain,
+    et un lecteur qui lit une heure impossible conclut à une faute de
+    saisie alors que la donnée est bonne. Une heure absente ne s'invente
+    pas : le nom de la gare est affiché seul, ce qui reste vrai.
+    """
+    if not isinstance(seconds, int):
+        return ""
+    sur_vingt_quatre = seconds % (24 * 3600)
+    return f"{sur_vingt_quatre // 3600:02d}:{sur_vingt_quatre // 60 % 60:02d}"
+
+
+def _trajet_text(trajet: object) -> str:
+    """Les gares du parcours figé, dans l'ordre, avec leur heure.
+
+    C'est la même donnée que la colonne `trajet` du CSV, rendue en HTML
+    pour qu'un lecteur sur téléphone n'ait pas à télécharger le fichier
+    pour savoir par où le train est passé. Le comptage porte sur un
+    tronçon ; le train, lui, venait d'ailleurs et continuait ailleurs.
+
+    Rien si le relevé n'a pas de parcours figé : un train signalé manquant
+    n'en a pas, et un comptage fait sans `trip_id` n'en a pas non plus. On
+    ne montre pas une liste vide qui ferait croire à un train sans arrêts.
+    """
+    if not isinstance(trajet, dict):
+        return ""
+    arrets = trajet.get("arrets")
+    if not isinstance(arrets, list) or not arrets:
+        return ""
+    lignes = []
+    for arret in arrets:
+        if not isinstance(arret, dict):
+            continue
+        nom = escape(str(arret.get("name") or arret.get("stop_id") or ""))
+        heure = _heure_texte(arret.get("depart_sec"))
+        lignes.append(
+            f"<li>{nom}<span class='heure'>{f' {heure}' if heure else ''}</span></li>"
+        )
+    return "<ol class='parcours'>" + "".join(lignes) + "</ol>" if lignes else ""
 
 
 def _photo_status(snapshot: object, key: str) -> str:
@@ -2260,12 +3316,74 @@ def _page_depuis(valeur: str) -> int:
         return 1
 
 
+def _stops_de_gare(stops_database: Path, nom: str) -> frozenset[str]:
+    """La famille d'identifiants d'une gare du catalogue, par son nom.
+
+    Le filtre de la liste est posé sur les identifiants, pas sur le nom :
+    le même quai peut s'appeler `StopArea:Annecy` dans une offre et
+    `StopPoint:AnnecyA` dans une autre, et un comparatif de noms
+    laisserait passer un comptage fait depuis l'un et pas depuis l'autre.
+
+    Le nom est cherché **exactement**, insensiblement à la casse et aux accents
+    (`name_key = cle_gare(?)`, voir `offer.cle_gare`) : « beziers » trouve
+    « Béziers », « saint etienne » trouve « Saint-Étienne ». Une recherche par
+    `LIKE '%nom%'` renverrait
+    « Lyon Part-Dieu » pour « Lyon », et le lecteur verrait les comptages
+    d'une gare qu'il n'a pas demandée. Aucun nom ne correspond → le filtre
+    est considéré comme non résolu et l'appelant affiche l'erreur ; il vaut
+    mieux aucune ligne qu'une ligne d'une autre gare.
+
+    Le catalogue peut être absent : sans lui, un nom ne peut pas être résolu
+    en identifiants, donc le filtre est ignoré. La comparaison par nom dans
+    `filtres.conditions` rattrape alors les saisies dont le nom a été écrit à
+    la main, ce qui vaut mieux que rien.
+    """
+    nom_propre = (nom or "").strip()
+    if not nom_propre or not stops_database.exists():
+        return frozenset()
+    from comptagefer.offer import _stop_family, open_stops
+
+    with open_stops(stops_database) as connection:
+        row = connection.execute(
+            "SELECT stop_id FROM stop WHERE is_area = 1 AND name_key = ?"
+            " ORDER BY stop_id LIMIT 1",
+            (cle_gare(nom_propre),),
+        ).fetchone()
+    if row is None:
+        return frozenset()
+    return frozenset(_stop_family(stops_database, row[0]))
+
+
+def _gare_connue(stops_database: Path, nom: str) -> str | None:
+    """Le nom canonique d'une gare du catalogue, ou `None`.
+
+    C'est le pendant de `find_line` pour le filtre gare : la valeur tapée
+    est mise dans la forme du catalogue (`Lyon` → `Lyon Part-Dieu`), pour
+    que le chip affiché et le nom comparé en SQL soient le même. Sans gare
+    importée, le nom est rendu tel quel plutôt que rejeté : le filtre par
+    nom dans `conditions` fonctionne alors sur les colonnes de texte.
+    """
+    nom_propre = (nom or "").strip()
+    if not nom_propre:
+        return None
+    if not stops_database.exists():
+        return nom_propre
+    from comptagefer.offer import open_stops
+
+    with open_stops(stops_database) as connection:
+        row = connection.execute(
+            "SELECT name FROM stop WHERE is_area = 1 AND name_key = ?"
+            " ORDER BY stop_id LIMIT 1",
+            (cle_gare(nom_propre),),
+        ).fetchone()
+    return str(row[0]) if row else None
+
+
 def _trips_de_ligne(timetable: Path, route_id: str) -> frozenset[str]:
     """Les circulations d'une ligne, pour le filtre `?ligne=`.
 
-    La même lecture que dans `_saisies_de_ligne`, mais pour le filtre au
-    lieu de la page ligne. Elle est ici pour que le filtre n'ait pas à
-    connaître la base timetable : `filtres.py` ne lit aucun fichier.
+    Cette lecture est ici pour que le filtre n'ait pas à connaître la base
+    timetable : `filtres.py` ne lit aucun fichier.
     """
     if not route_id or not _lignes_disponibles(timetable):
         return frozenset()
@@ -2278,227 +3396,17 @@ def _trips_de_ligne(timetable: Path, route_id: str) -> frozenset[str]:
         )
 
 
-def _saisies_de_ligne(database: Path, timetable: Path, route_id: str) -> list[dict]:
-    """Les comptages rattachés à une ligne.
-
-    Le rattachement passe par le trip : c'est le seul lien écrit quand le
-    comptage a été fait, et il dit la ligne exacte, ce qu'une paire
-    origine-destination ne dit pas — deux lignes se partagent souvent le même
-    corridor. Un comptage sans trip_id, et un « train signalé », n'ont pas de
-    ligne : on ne les invente pas, on ne les affiche pas ici.
-    """
-    from comptagefer.timetable import _has_lines
-
-    if not timetable.exists() or not _has_lines(timetable):
-        return []
-    with sqlite3.connect(timetable) as connection:
-        trips = {row[0] for row in connection.execute(
-            "SELECT trip_id FROM trip_ligne WHERE route_id = ?", (route_id,)
-        )}
-    if not trips:
-        return []
-    marques = ",".join("?" for _ in trips)
-    with sqlite3.connect(database) as connection:
-        rows = connection.execute(
-            f"""
-            SELECT client_id, origin_stop_id, destination_stop_id, origin_name, destination_name,
-                   trip_id, passengers, reliability, pseudo, standing, seats_free, imbalance,
-                   materiel, composition, perimetre,
-                   snapshot, kind, created_at, legs
-            FROM saisie
-            WHERE trip_id IN ({marques}) AND kind IN ('count', 'serpent')
-            ORDER BY created_at
-            """,
-            tuple(trips),
-        ).fetchall()
-    return _saisie_dicts(rows)
-
-
-def _saisie_dicts(rows: list) -> list[dict]:
-    listed = []
-    for row in rows:
-        listed.append(
-            {
-                "client_id": row[0],
-                "origin_stop_id": row[1],
-                "destination_stop_id": row[2],
-                "origin_name": row[3],
-                "destination_name": row[4],
-                "trip_id": row[5],
-                "passengers": row[6],
-                "reliability": row[7],
-                "pseudo": row[8],
-                "standing": row[9],
-                "seats_free": row[10],
-                "imbalance": row[11],
-                "materiel": row[12],
-                "composition": row[13],
-                "perimetre": row[14],
-                "snapshot": json.loads(row[15]) if row[15] else None,
-                "kind": row[16],
-                "created_at": row[17],
-                "legs": json.loads(row[18]) if row[18] else None,
-            }
-        )
-    return listed
-
-
-def _line_page(ligne: dict, rows: list[dict], arrets: list[dict]) -> str:
-    """La page d'une ligne : ses arrêts, ses comptages, ou une invitation.
-
-    Sur un écran large, les arrêts et les comptages se lisent côte à côte : la
-    colonne de gauche dit où la ligne va, celle de droite ce qu'on y a
-    compté. Empilés sur un téléphone, ils se lisent dans l'ordre, ce qui est
-    le bon ordre là-bas.
-    """
-    titre = escape(ligne["titre"])
-    mode = {"train": "train", "car": "car", "tramway": "tramway"}.get(ligne.get("mode") or "", "")
-
-    if arrets:
-        liste_arrets = "<ol class='stops'>" + "".join(
-            f"<li>{escape(arret['name'])}</li>" for arret in arrets
-        ) + "</ol>"
-    else:
-        liste_arrets = "<p>Les arrêts de cette ligne ne sont pas dans l'horaire importé.</p>"
-
-    if rows:
-        # La page ligne n'a pas de tableau : ses comptages sont déjà dans le
-        # contexte d'une ligne et de ses arrêts, et deux colonnes de cartes
-        # se lisent mieux qu'un tableau qui perdrait le trajet complet.
-        corps = f"<div class='grille'>{_reading_cards(rows)}</div>"
-    else:
-        # Pas de carte blanche : l'invitation à compter est la page, et la
-        # liste des arrêts est déjà ce qu'il faut pour savoir où monter. Le
-        # lien est un bouton visible : un lien en fin de paragraphe, dans une
-        # page faite pour être lue dans un train, passe inaperçu.
-        corps = (
-            "<div class='card'>"
-            "<p><strong>Aucun comptage sur cette ligne pour l'instant.</strong></p>"
-            "<p>Les lignes se comptent dans le train, sur un trajet. "
-            "Une ligne sans comptage n'est pas une ligne vide : elle est "
-            "simplement encore muette.</p>"
-            "<p><a class='bouton' href='/'>Compter un train</a></p>"
-            "</div>"
-        )
-
-    ligne_mode = f"<p class='mode'>{mode}</p>" if mode else ""
-    contenu = (
-        f"{ligne_mode}"
-        "<div class='colonnes'>"
-        f"<section><h2>Arrêts</h2>{liste_arrets}</section>"
-        f"<section><h2>Comptages</h2>{corps}</section>"
-        "</div>"
-    )
-    return chrome(
-        ligne["titre"],
-        contenu,
-        actif="",
-        extra_css="""
-  .mode { font-size: 0.85rem; color: var(--gris); text-transform: uppercase; letter-spacing: 0.04em; }
-  ol.stops { padding-left: 1.2rem; }
-  ol.stops li { margin: 0.25rem 0; }
-  @media (min-width: 48rem) {
-    /* Deux colonnes dès qu'il y a de la place : sur une page ligne, le
-       rapport arrêts/comptages se lit côte à côte, ce qu'une colonne
-       unique interdit. */
-    .colonnes { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: 1.6rem; }
-  }
-""",
-    )
-
-
 def _link(href: str, text: str) -> str:
     return f'<a href="{href}">{escape(text)}</a>'
 
 
 def _plain_reading_page(titre: str, corps: str) -> str:
-    """Une page de lecture sans liste : ni ligne inconnue, ni paramètre oublié.
+    """Une page de lecture sans liste, ni paramètre oublié.
 
     Elle garde les mentions et la navigation, sinon on pourrait atterrir sur une
     page qui ne dit ni ce que sont ces chiffres, ni comment revenir.
     """
     return chrome(titre, f"<div class='card'><p>{corps}</p></div>")
-
-
-def _search_page(query: str, stops_database: Path, timetable: Path) -> str:
-    """Un seul champ pour une gare ou une ligne.
-
-    Le cas d'usage est « Lyon » sans savoir si c'est une gare ou un nom de
-    ligne : deux champs feraient choisir avant de savoir quoi chercher.
-    """
-    requete = query.strip()
-    gares = search_stops(stops_database, requete) if requete else []
-    lignes = search_lines(timetable, requete) if requete and _lignes_disponibles(timetable) else []
-
-    if not requete:
-        corps = (
-            "<div class='card'><p>Écrivez un nom de gare ou de ligne. "
-            "« Lyon » trouve les deux : la gare, et les lignes qui la traversent.</p></div>"
-        )
-    else:
-        morceaux = []
-        if gares:
-            # Les gares étaient du texte brut : une liste qu'on ne peut pas
-            # sélectionner est une liste qui ne mène nulle part, et la page
-            # répondait 200 en donnant l'impression d'avoir trouvé. Le nom
-            # porte maintenant l'identifiant, donc le lien ouvre les
-            # comptages de **cette** gare.
-            morceaux.append(
-                "<h2>Gares</h2><ul class='stops'>"
-                + "".join(
-                    f"<li><a href='{_lien_gare(gare['stop_id'])}'>{escape(gare['name'])}</a></li>"
-                    for gare in gares
-                )
-                + "</ul>"
-            )
-        if lignes:
-            morceaux.append(
-                "<h2>Lignes</h2><ul class='stops'>"
-                + "".join(
-                    f"<li><a href=\"/ligne?ligne={quote(found['route_id'])}\">{escape(found['titre'])}</a></li>"
-                    for found in lignes
-                )
-                + "</ul>"
-            )
-        if not morceaux:
-            corps = (
-                "<div class='card'><p>Rien pour cette recherche.</p>"
-                "<p>Les gares viennent du GTFS national. Les lignes aussi, "
-                "mais seulement si l'import a été refait depuis la dernière mise à jour.</p></div>"
-            )
-        else:
-            # Le conteneur existe même avec une seule des deux listes : la
-            # grille doit savoir qu'il y a deux enfants possibles, sinon une
-            # recherche qui ne trouve que des lignes les étire sur toute la
-            # largeur.
-            corps = f"<div class='resultats'>{''.join(morceaux)}</div>"
-
-    form = (
-        "<form action='/rechercher' method='get'>"
-        "<label for='q'>Gare ou ligne</label>"
-        "<input id='q' type='search' name='q' enterkeyhint='search' autocomplete='off'"
-        f" value='{escape(requete, quote=True)}' placeholder='Lyon, C13, Bourg-en-Bresse'>"
-        "<button type='submit'>Chercher</button>"
-        "</form>"
-    )
-    return chrome(
-        "Rechercher",
-        form + corps,
-        actif="/rechercher",
-        extra_css="""
-  input[type="search"] { width: 100%; box-sizing: border-box; font: inherit; padding: 0.7rem;
-                         border-radius: 0.6rem; border: 1px solid #b9b2a6; background: #fff; }
-  button { font: inherit; padding: 0.7rem 1rem; border: 0; border-radius: 0.6rem;
-           background: var(--encre); color: #fff; margin-top: 0.4rem; }
-  ul.stops { list-style: none; padding: 0; }
-  ul.stops li { background: #fff; border-radius: 0.6rem; padding: 0.6rem 0.8rem; margin: 0.3rem 0; }
-  @media (min-width: 48rem) {
-    /* Deux colonnes : gares d'un côté, lignes de l'autre. Sur un téléphone
-       les deux listes s'empilent, et c'est la bonne lecture. */
-    .resultats { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1.2rem; }
-  }
-""",
-    )
 
 
 def _lignes_disponibles(timetable: Path) -> bool:
@@ -2511,23 +3419,85 @@ def _materiel_texte(row: dict) -> str:
     """Le matériel, sa composition et le périmètre, en une phrase lisible.
 
     « UM3, compté sur une voiture » est plus clair que trois cases vides pour
-    celui qui relit un comptage sur une page ligne. Rien ne s'affiche quand les
+    celui qui relit un comptage. Rien ne s'affiche quand les
     trois sont absents : un relevé sans matériel ne doit pas laisser une ligne
     vide qui ressemble à une information manquante alors que c'est un choix.
     """
     composition = row.get("composition") or ""
     perimetre = row.get("perimetre") or ""
     materiel = row.get("materiel") or ""
-    if not composition and not perimetre:
+    nb_voitures = row.get("nb_voitures")
+    if not composition and not perimetre and not isinstance(nb_voitures, int):
         return ""
     parties = []
     if materiel:
         parties.append(escape(materiel))
+    if isinstance(nb_voitures, int):
+        parties.append(f"rame de {nb_voitures} voiture{'s' if nb_voitures > 1 else ''}")
     if composition:
-        etendue = {"voiture": "compté sur une voiture", "um": "compté sur toute la rame"}.get(perimetre)
+        formation = materiel_module.formation(materiel) if materiel else None
+        if row.get("voitures") and (formation is not None or isinstance(nb_voitures, int)):
+            # Le mot de la formation, pas celui du périmètre : un AGC se compte
+            # par caisse, une rame tractée par voiture. Écrire « voiture » sur
+            # un AGC n'est pas une faute d'orthographe, c'est le mauvais
+            # vocabulaire — et c'est celui qui compte qui le lit.
+            etendue = f"compté par {formation.mot if formation is not None else 'voiture'}"
+        else:
+            etendue = {"voiture": "compté sur une voiture", "um": "compté sur toute la rame"}.get(perimetre)
         label = f"{escape(composition)}" + (f", {etendue}" if etendue else "")
         parties.append(label)
+    representativite = REPRESENTATIVITES.get(row.get("representativite") or "")
+    if representativite:
+        parties.append(representativite)
     return " · ".join(parties)
+
+
+def _repartition_texte(row: dict) -> str:
+    """La répartition comptée, rame par rame et voiture par voiture.
+
+    Deux niveaux, et le second n'est pas un résumé du premier : les rames
+    disent comment le train se partage, les voitures comment chaque rame se
+    partage. Une rame à 180 voyageurs répartis sur quatre voitures ne se lit
+    pas comme une rame à 180 dans une seule.
+
+    Rien quand il n'y a pas de répartition : un relevé sans matériel n'en a
+    pas, et une liste vide ferait croire à un comptage qui n'aurait rien vu.
+    """
+    voitures = row.get("voitures")
+    rames = row.get("rames")
+    if not isinstance(voitures, list) and not isinstance(rames, list):
+        return ""
+    formation = materiel_module.formation(row.get("materiel"))
+    mot = formation.pluriel if formation is not None else "voitures"
+    totaux: dict[int, int] = {}
+    if isinstance(rames, list):
+        for item in rames:
+            if not isinstance(item, dict) or not isinstance(item.get("rame"), int):
+                continue
+            if isinstance(item.get("passengers"), int):
+                totaux[item["rame"]] = item["passengers"]
+    par_rame: dict[int, list[int]] = {}
+    if isinstance(voitures, list):
+        for item in voitures:
+            if not isinstance(item, dict) or not isinstance(item.get("rame"), int):
+                continue
+            if isinstance(item.get("passengers"), int):
+                par_rame.setdefault(item["rame"], []).append(item["passengers"])
+    lignes = []
+    for rame in sorted(set(par_rame) | set(totaux)):
+        detail = par_rame.get(rame)
+        total = totaux.get(rame)
+        if total is None and detail:
+            total = sum(valeur for valeur in detail if isinstance(valeur, int))
+        iframe = f"Rame {rame}"
+        if detail:
+            valeurs = ", ".join(str(valeur) for valeur in detail)
+            lignes.append(
+                f"<li>{iframe} : {valeurs} — {total} voyageurs sur {len(detail)} {escape(mot)}</li>"
+            )
+        else:
+            lignes.append(f"<li>{iframe} : {total} voyageurs</li>")
+    return "<ul class='repartition'>" + "".join(lignes) + "</ul>" if lignes else ""
 
 
 def _date_fr(created_at: object) -> str:
@@ -2552,6 +3522,83 @@ def _date_fr(created_at: object) -> str:
     if moment.tzinfo is not None:
         moment = moment.astimezone(ZoneInfo("Europe/Paris"))
     return moment.strftime("%d/%m/%Y à %H:%M")
+
+
+def _noms_des_stops(stops_database: Path | None, stop_ids: list[str]) -> dict[str, str]:
+    """Les noms exacts du référentiel, indexés par identifiant d'arrêt."""
+    identifiants = list(dict.fromkeys(str(stop_id) for stop_id in stop_ids if stop_id))
+    if not identifiants or stops_database is None or not stops_database.exists():
+        return {}
+
+    noms = {}
+    with open_stops(stops_database) as connection:
+        for debut in range(0, len(identifiants), 500):
+            tranche = identifiants[debut : debut + 500]
+            placeholders = ", ".join("?" for _ in tranche)
+            rows = connection.execute(
+                "SELECT s.stop_id, COALESCE(NULLIF(TRIM(p.name), ''), s.name) "
+                "FROM stop AS s LEFT JOIN stop AS p ON p.stop_id = s.parent "
+                f"WHERE s.stop_id IN ({placeholders})",
+                tranche,
+            ).fetchall()
+            for stop_id, nom in rows:
+                nom = str(nom or "").strip()
+                if nom:
+                    noms[str(stop_id)] = nom
+    return noms
+
+
+def _avec_noms_od(stops_database: Path | None, rows: list[dict]) -> list[dict]:
+    """Remplace les noms des signalements par ceux résolus depuis leurs IDs."""
+    if stops_database is None:
+        return rows
+    signalements = [row for row in rows if row.get("kind") == "missing"]
+    noms = _noms_des_stops(
+        stops_database,
+        [
+            str(row.get(cle) or "")
+            for row in signalements
+            for cle in ("origin_stop_id", "destination_stop_id")
+        ],
+    )
+    return [
+        {
+            **row,
+            "origin_name": noms.get(str(row.get("origin_stop_id") or ""))
+            or row.get("origin_name"),
+            "destination_name": noms.get(str(row.get("destination_stop_id") or ""))
+            or row.get("destination_name"),
+        }
+        if row.get("kind") == "missing"
+        else row
+        for row in rows
+    ]
+
+
+def _od_texte(row: dict) -> str:
+    if row.get("kind") == "missing":
+        origine = row.get("origin_name") or "—"
+        destination = row.get("destination_name") or "—"
+    else:
+        origine = row.get("origin_name") or row.get("origin_stop_id") or "—"
+        destination = row.get("destination_name") or row.get("destination_stop_id") or "—"
+    return f"{escape(str(origine))} → {escape(str(destination))}"
+
+
+def _date_reference(row: dict) -> str:
+    """La date du train pour l'historique, celle de saisie sinon."""
+    if row.get("is_historical"):
+        return str(row.get("observed_at") or row.get("created_at") or "")
+    return str(row.get("created_at") or "")
+
+
+def _date_liste(row: dict) -> str:
+    if row.get("is_historical"):
+        return (
+            f"Observé le {_date_fr(row.get('observed_at'))}<br>"
+            f"<small>Historique · saisi le {_date_fr(row.get('created_at'))}</small>"
+        )
+    return escape(_date_fr(row.get("created_at")))
 
 
 def _indicateur_texte(valeur: object, unite: str) -> str:
@@ -2634,6 +3681,30 @@ def _fiabilite_texte(row: dict) -> str:
     return f"{mot} ({valeur} %)"
 
 
+def _photo_detail(row: dict) -> str:
+    """Les cinq rôles de la photo figée, sans relire le flux actuel."""
+    snapshot = row.get("snapshot")
+    roles = (
+        ("courant", "Train compté"),
+        ("precedent", "Précédent, tous types"),
+        ("precedent_meme_type", "Précédent du même type"),
+        ("suivant", "Suivant, tous types"),
+        ("suivant_meme_type", "Suivant du même type"),
+    )
+    if not any(_photo_label(snapshot, key) for key, _ in roles):
+        return "aucune photo du temps réel"
+    lignes = [
+        f"<li><strong>{role}</strong> : {escape(_photo_label(snapshot, key) or 'non renseigné')}</li>"
+        for key, role in roles
+    ]
+    return (
+        "<p>Circulations sur le même trajet, avant et après le train compté. "
+        "« Même type » désigne la même catégorie (TER, TGV, etc.). "
+        "Un même train peut apparaître dans les deux catégories de voisins.</p>"
+        "<ul>" + "".join(lignes) + "</ul>"
+    )
+
+
 def _photo_phrase(row: dict) -> str:
     """La photo du temps réel, en une ligne lisible.
 
@@ -2703,6 +3774,14 @@ def _reading_cards(rows: list[dict]) -> str:
     for row in rows:
         materiel = _materiel_texte(row)
         ligne_materiel = f"<p class='status'>{materiel}</p>" if materiel else ""
+        if row.get("kind") == "missing" and row.get("is_historical"):
+            resume = f"Train signalé sur {_od_texte(row)} · temps réel inconnu."
+        elif row.get("kind") == "missing":
+            resume = f"Train signalé sur {_od_texte(row)}."
+        elif row.get("is_historical"):
+            resume = "Temps réel inconnu · offre théorique"
+        else:
+            resume = _photo_phrase(row)
         # Le lien de détail est aussi en bas de carte, et pas seulement dans
         # le titre : sur téléphone le titre se lit vite et se tape par
         # habitude, alors qu'un lien nommé ne demande pas de deviner qu'il
@@ -2710,12 +3789,12 @@ def _reading_cards(rows: list[dict]) -> str:
         cards.append(
             "<article class='card'>"
             + _card_tete(row)
-            + f"<p class='status'>{_date_fr(row.get('created_at'))}</p>"
+            + f"<p class='status'>{_date_liste(row)}</p>"
             + ligne_materiel
             + _pastilles(row)
             + _legs_text(row.get("legs"))
             + _commentaire(row)
-            + f"<p class='status'>{_photo_phrase(row)}</p>"
+            + f"<p class='status'>{resume}</p>"
             + f"<p class='status'><a href='{_lien_releve(row)}'>Détail du comptage</a></p>"
             + "</article>"
         )
@@ -2734,7 +3813,7 @@ def _trier(rows: list[dict], tri: str, sens: str) -> list[dict]:
     orthographié est une page perdue.
     """
     ranges = {
-        "date": lambda r: r.get("created_at") or "",
+        "date": lambda r: _date_reference(r),
         "passengers": lambda r: r.get("passengers") or 0,
         "reliability": lambda r: r.get("reliability") or 0,
         "pseudo": lambda r: (r.get("pseudo") or "").lower(),
@@ -2809,15 +3888,17 @@ def _reading_table(rows: list[dict], tri: str, sens: str, filtres: Filtres) -> s
         materiel = _materiel_texte(row) or vide
         fiabilite = _fiabilite_texte(row) or vide
         pseudo = escape(row["pseudo"]) if row["pseudo"] else vide
-        moment = escape(_date_fr(row.get("created_at")))
+        moment = _date_liste(row)
         # Le trajet est un lien vers le relevé. Sur grand écran c'est la
         # seule colonne qui décrit le relevé, donc c'est elle qui doit
         # porter la sortie vers le détail — un lien nommé en fin de ligne
         # ferait une colonne de plus, et du bruit visuel dans chaque ligne.
-        trajet = (
-            f"<a href='{_lien_releve(row)}'>"
-            f"{escape(row['origin_name'] or '')} → {escape(row['destination_name'] or '')}</a>"
+        od = (
+            _od_texte(row)
+            if row.get("kind") == "missing"
+            else f"{escape(row['origin_name'] or '')} → {escape(row['destination_name'] or '')}"
         )
+        trajet = f"<a href='{_lien_releve(row)}'>{od}</a>"
         cellules = [
             f"<td class='nombre'>{moment}</td>",
             f"<td>{trajet}</td>",
@@ -2860,11 +3941,7 @@ def _resume(affiches: list[dict], tranche: list[dict], total: int) -> str:
     """
     if not affiches:
         return ""
-    dates = sorted(
-        r["created_at"]
-        for r in affiches
-        if isinstance(r.get("created_at"), str) and r["created_at"]
-    )
+    dates = sorted(date for row in affiches if (date := _date_reference(row)))
     if not dates:
         return f"<p class='status'>{len(affiches)} comptage{_pluriel(len(affiches))}, sans date.</p>"
     debut = _date_fr(dates[0]).split(" à ")[0]
@@ -2903,6 +3980,74 @@ def _pluriel(nombre: int) -> str:
     return "s" if nombre > 1 else ""
 
 
+# Les paramètres que « Tout enlever » et la page vide retirent. `vue`, `tri` et
+# `sens` n'y sont pas : ce sont des préférences de lecture, pas des filtres.
+_TOUT_ENLEVER = {cle: "" for cle in ("depuis", "jusqu", "mode", "ligne", "gare", "gare2")}
+
+# L'autocomplétion des champs gare : une `<datalist>` par champ, alimentée par
+# `/api/stops`. Sans JavaScript, le champ reste un texte libre et le filtre
+# accepte toujours un nom saisi à la main. À partir de 2 caractères la liste est
+# courte ; à partir de 5, `tout=1` demande la liste complète des
+# correspondances (la même règle que le serveur : `SEUIL_LISTE_COMPLETE`).
+# Les réponses arrivées dans le désordre sont écartées (compteur), et un nom
+# choisi dans la liste est le nom canonique du catalogue, donc retrouvé tel quel
+# par le filtre.
+_SCRIPT_GARES = """<script>
+(function () {
+  var SEUIL_TOUT = 5;
+  function brancher(champ) {
+    var liste = document.getElementById(champ.getAttribute("list"));
+    if (!liste) return;
+    var dernier = 0, minuteur = null;
+    function chercher() {
+      var q = champ.value.trim();
+      var numero = ++dernier;
+      if (q.length < 2) { liste.replaceChildren(); return; }
+      var url = "/api/stops?q=" + encodeURIComponent(q) + (q.length >= SEUIL_TOUT ? "&tout=1" : "");
+      fetch(url).then(function (r) { return r.ok ? r.json() : []; }).then(function (gares) {
+        if (numero !== dernier) return;
+        var vus = {};
+        liste.replaceChildren();
+        gares.forEach(function (gare) {
+          if (vus[gare.name]) return;
+          vus[gare.name] = true;
+          var option = document.createElement("option");
+          option.value = gare.name;
+          liste.appendChild(option);
+        });
+      }).catch(function () {});
+    }
+    champ.addEventListener("input", function () {
+      clearTimeout(minuteur);
+      minuteur = setTimeout(chercher, 120);
+    });
+  }
+  document.querySelectorAll("input[data-gares]").forEach(brancher);
+})();
+</script>
+"""
+
+
+def _champ_gare(nom: str, etiquette: str, valeur: str) -> str:
+    """Un champ gare avec sa liste de suggestions.
+
+    `list=` relie le champ à sa `<datalist>` : le navigateur affiche les options
+    pendant la frappe, sur ordinateur comme sur téléphone, et le clavier suffit.
+    `autocomplete='off'` ne coupe que l'historique du navigateur, pas la liste.
+    """
+    return (
+        "<p class='champ'>"
+        f"<label for='{nom}'>{escape(etiquette)}</label>"
+        f"<input id='{nom}' type='text' name='{nom}' autocomplete='off' list='{nom}-liste'"
+        f" data-gares value='{escape(valeur, quote=True)}'"
+        # Pas d'exemple de nom de gare : le test d'administration cherche « Lyon »
+        # dans la page pour prouver qu'un relevé a disparu.
+        " placeholder='nom de la gare'>"
+        f"<datalist id='{nom}-liste'></datalist>"
+        "</p>"
+    )
+
+
 def _filtres_html(filtres: Filtres, vue: str) -> str:
     """Le formulaire de filtre, et l'état de ce qui est appliqué.
 
@@ -2910,17 +4055,15 @@ def _filtres_html(filtres: Filtres, vue: str) -> str:
     donc c'est un formulaire natif qui les produit, et la même URL peut
     être partagée, signetée et testée.
 
-    Le champ « ligne » est un texte libre et non une liste déroulante,
-    pour une raison qui tient au GTFS national : il attribue le même
-    « C13 » à six lignes différentes, donc une liste déroulante de noms
-    courts ouvrirait une page au hasard. Le champ prend le `route_id`,
-    que donne `/ligne`, et le résultat est annoncé en cas d'erreur.
+    Le champ « ligne » est un texte libre, parce que le GTFS national
+    attribue le même « C13 » à plusieurs lignes. Il prend le `route_id`
+    quand il est connu et annonce le résultat en cas d'erreur.
     """
     mode_options = "".join(
         f"<option value='{escape(nom)}'"
         + (" selected" if filtres.mode == nom else "")
         + f">{titre}</option>"
-        for nom, titre in (("", "tous"), ("unique", "comptage unique"), ("serpent", "serpent"), ("signale", "train signalé"))
+        for nom, titre in (("", "tous"), ("unique", "comptage unique"), ("serpent", "serpent"), ("signale", "train signalé manquant"))
     )
     # Les filtres écartés et les bornes inversées sont affichés ici, et pas
     # seulement dans l'écran « liste vide » : un filtre illisible sur une
@@ -2954,17 +4097,24 @@ def _filtres_html(filtres: Filtres, vue: str) -> str:
         # *balise*, est la seule forme qui tienne dans n'importe quel nombre
         # de colonnes.
         f"{_champ_texte('depuis', 'Depuis le', filtres.depuis, '2026-01-31')}"
-        f"{_champ_texte('jusqu', 'Jusqu’au le', filtres.jusqu, '2026-01-31')}"
+        f"{_champ_texte('jusqu', 'Jusqu’au', filtres.jusqu, '2026-01-31')}"
         "<p class='champ'>"
         "<label for='mode'>Mode</label>"
         f"<select id='mode' name='mode'>{mode_options}</select>"
         "</p>"
-        "<p class='champ'>"
-        "<label for='ligne'>Ligne (route_id)</label>"
-        f"<input id='ligne' type='text' name='ligne' autocomplete='off' value='{escape(filtres.ligne, quote=True)}'"
-        " placeholder='C13 ou le route_id'>"
-        "</p>"
-        f"{_champ_cache(vue)}"
+        f"{_champ_gare('gare', 'Gare', filtres.gare)}"
+        f"{_champ_gare('gare2', 'et la gare', filtres.gare2)}"
+        # `?ligne=` n'est plus proposé : le lecteur cherche une gare, pas un
+        # `route_id` du GTFS. Le filtre reste lu et affiché, donc un lien
+        # partagé ou un signet qui le porte filtre encore — et le champ caché
+        # le rend au formulaire, sans quoi le premier « Filtrer » le
+        # retirerait en silence.
+        + (
+            f"<input type='hidden' name='ligne' value='{escape(filtres.ligne, quote=True)}'>"
+            if filtres.ligne
+            else ""
+        )
+        + f"{_champ_cache(vue)}"
         f"{chips}"
         f"{alertes}"
         "<div class='filtres-actions'>"
@@ -2972,7 +4122,7 @@ def _filtres_html(filtres: Filtres, vue: str) -> str:
         # Même règle que le lien de la page vide : « Tout enlever » retire
         # tout, sinon le lecteur se retrouve sur une page qui reste
         # filtrée et se demande ce qu'il n'a pas enlevé.
-        f"<a class='retirer' href='{lien_comptages(filtres, vue=vue, tri='', sens='', page='')}'>Tout enlever</a>"
+        f"<a class='retirer' href='{lien_comptages(filtres, vue=vue, tri='', sens='', page='', **_TOUT_ENLEVER)}'>Tout enlever</a>"
         "</div>"
         "</form>"
     )
@@ -3026,7 +4176,7 @@ def _filtre_vide(filtres: Filtres) -> str:
     # « celui-ci ». `lien_comptages(filtres)` sans surcharge conserverait
     # `depuis=` et `jusqu=`, et le lien mènerait à la même page vide —
     # un bouton « réessayer » qui ne réessaie rien.
-    sortie = {cle: "" for cle in ("depuis", "jusqu", "mode", "ligne", "vue", "tri", "sens", "page")}
+    sortie = {**_TOUT_ENLEVER, **{cle: "" for cle in ("vue", "tri", "sens", "page")}}
     return (
         "<div class='card vide-filtre'>"
         f"<p>Aucun comptage ne correspond à ce filtre : {chips}.</p>"
@@ -3192,6 +4342,7 @@ def _reading_page(
     vue: str = "",
     page: int = 1,
     total: int | None = None,
+    stops_database: Path | None = None,
 ) -> str:
     """La liste des comptages, la plus récente d'abord.
 
@@ -3203,6 +4354,7 @@ def _reading_page(
     `filtres`, `vue` et `page` ont des valeurs par défaut pour que
     l'appel direct reste possible ; la route les fournit tous.
     """
+    rows = _avec_noms_od(stops_database, rows)
     filtres = filtres or Filtres()
     total = total if total is not None else len(rows)
     # `en_paires`, pas `par_paire` : ce dernier nom est celui de la
@@ -3263,6 +4415,7 @@ def _reading_page(
         "Comptages",
         corps,
         actif="/comptages",
+        extra_script=_SCRIPT_GARES,
         extra_css="""
   .pastilles { margin: 0.3rem 0 0.4rem; }
   .pastille { display: inline-block; background: #f0ece2; border: 1px solid var(--bord);
@@ -3304,12 +4457,11 @@ def _reading_page(
   nav.pagination { display: flex; gap: 1rem; align-items: center; margin: 1rem 0;
                    justify-content: space-between; }
   @media (min-width: 48rem) {
-    /* Les quatre filtres sur une rangée, pas quatre lignes empilées dans
-       72 rem de largeur. Quatre colonnes et non cinq : le cinquième enfant
-       est le `input type="hidden"`, qui ne prend pas de place, et le
-       cinquième *champ* — le bouton — est posé plus bas par
+    /* Les cinq filtres (dates, mode, les deux gares) sur une rangée, pas cinq
+       lignes empilées dans 72 rem de largeur. Les `input type="hidden"` ne
+       prennent pas de place, et le bouton est posé plus bas par
        `.filtres-actions`. */
-    form.filtres { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+    form.filtres { grid-template-columns: repeat(5, minmax(0, 1fr)); }
     /* Le tableau remplace les cartes, il ne s'ajoute pas à elles : sans
        cette ligne, un lecteur sur grand écran verrait la liste deux fois,
        une fois en cartes et une fois en tableau. */
@@ -3335,7 +4487,7 @@ def _method_page() -> str:
 
 <p>Bienvenue sur ComptagesFer. Ce site permet de contribuer à la connaissance
 des flux ferroviaires (+ certains cars TER) en France, y compris sur les trains
-franciliens (RER, ligne U) et les TER d'Île-de-France. C'est précieux pour ouvrir
+Transiliens et RER. C'est précieux pour ouvrir
 ces données au plus grand nombre. Vous pouvez consulter et exporter les
 comptages réalisés, sans restrictions, mais en gardant en tête qu'il s'agit de
 chiffres collectés par des particuliers, sans garantie de fiabilité.</p>
@@ -3353,19 +4505,18 @@ départ, ou descendant d'un train qui termine son trajet là. Ce dernier cas est
 intéressant, car c'est souvent à la gare « centrale », origine ou terminus, que
 le train est le plus chargé.</p>
 
-<div class="note">
-<p><strong>Ce n'est pas une fréquentation officielle.</strong> Les données officielles
-de fréquentation des trains régionaux ne sont pas publiques, ou le sont sous des
-conditions étroites. Ce que vous voyez ici vient de gens qui ont compté, dans
-leur train, à leur main.</p>
-</div>
+
 
 <h2>Comment ça marche</h2>
 
 <p>Cliquez sur «&nbsp;ComptagesFer&nbsp;» ou sur «&nbsp;Compter&nbsp;», puis choisissez
 l'origine et la destination du <strong>trajet compté</strong> — et non pas
 l'origine-destination de la ligne. L'outil doit associer le comptage à
-l'interstation réellement observée. Ensuite, deux cas de figure.</p>
+l'interstation réellement observée. Vous pouvez ensuite indiquer le
+<strong>matériel roulant</strong> (facultatif, choisi dans une liste de
+formations TER), la <strong>composition</strong> du train (US, UM2, UM3) et,
+sur un schéma, <strong>les rames que vous comptez</strong> — tout le train ou
+seulement une rame d'une UM. Ensuite, trois cas de figure.</p>
 
 <h3>1) Comptage unique</h3>
 
@@ -3385,7 +4536,31 @@ dernière gare desservie avant l'arrivée (gare terminus) ou la première gare
 desservie après le départ (gare d'origine), afin d'affecter le compte à une
 interstation précise.</p>
 
-<h3>2) Comptage « serpent de charge »</h3>
+<h3>2) Comptage par voiture, ou par rame</h3>
+
+<p>Si vous avez reconnu le matériel roulant, l'outil dessine les voitures (ou
+les caisses, selon la formation) de la rame et vous les comptez l'une après
+l'autre&nbsp;: la valeur trouvée s'affiche sur le schéma, et vous pouvez revenir
+en arrière pour corriger. Si vous comptez plusieurs rames, un bouton passe à la
+rame suivante. Le total est la somme des voitures, et la répartition voiture par
+voiture est enregistrée&nbsp;: elle dit <em>où</em> sont les voyageurs dans la
+rame, et pas seulement combien ils sont.</p>
+
+<p>Si vous n'avez pas reconnu le matériel mais que le train est en UM et que
+vous comptez plusieurs rames, l'outil enregistre un effectif par rame. C'est la
+même distinction que ci-dessus&nbsp;: 180 voyageurs dans une voiture d'une UM3 et
+180 dans les trois ne sont pas le même relevé.</p>
+
+<p>Sans matériel reconnu, vous pouvez indiquer le nombre de voitures de la
+rame&nbsp;: le comptage se fait alors voiture par voiture, comme avec un matériel.
+Dans les deux cas, «&nbsp;Je ne compte pas cette voiture&nbsp;» passe une voiture
+sans lui donner de zéro. Si des voitures ont été passées, dites à la fin si les
+voitures comptées sont représentatives des autres, moins fréquentées ou plus
+fréquentées&nbsp;: c'est ce qui permet de rapporter leur effectif au train
+entier. Le CSV porte ces renseignements dans les colonnes
+<code>nb_voitures</code> et <code>representativite</code>.</p>
+
+<h3>3) Comptage « serpent de charge »</h3>
 
 <p>L'outil permet d'enregistrer toutes les montées et descentes au fil d'un
 trajet donné. Indiquez la gare de début du comptage et la gare de fin, même si
@@ -3400,7 +4575,7 @@ de charge en&nbsp;% entre les différentes voitures du train. À chaque gare,
 vous saurez ainsi quel est l'effectif du train, en soustrayant les voyageurs
 descendus et en ajoutant les voyageurs montés.</p>
 
-<p>Dans les deux cas, les commentaires sont précieux&nbsp;: train précédent
+<p>Dans tous les cas, les commentaires sont précieux&nbsp;: train précédent
 supprimé, train très en retard qui expliquerait une forte charge, mise en place
 d'un car de substitution qui expliquerait à l'inverse une charge plus faible,
 etc.</p>
@@ -3408,13 +4583,8 @@ etc.</p>
 <p>À chaque comptage, l'outil enregistre aussi le <strong>trajet complet du
 train</strong>, pas seulement le tronçon que vous avez compté&nbsp;: toutes les
 gares qu'il dessert, du départ à l'arrivée, avec l'heure de chacune. Vous ne
-faites rien de plus, et la saisie ne change pas. C'est pour plus tard, quand on
-voudra estimer une fréquentation&nbsp;: la charge qu'un train emporte au-delà du
-tronçon compté est exactement ce qu'un effectif à un endroit ne dit pas. Ce
-trajet est une copie figée au moment du comptage, et non une lecture de
-l'horaire au moment où vous consultez cette page&nbsp;: si une ligne change de
-gares plus tard, votre comptage dira toujours ce que vous avez vu ce jour-là. Si
-vous n'avez pas choisi de train, il n'y a rien&nbsp;: l'outil ne devine pas.</p>
+faites rien de plus, et la saisie ne change pas.</p>
+
 
 <h2>D'où viennent les données</h2>
 
@@ -3422,19 +4592,20 @@ vous n'avez pas choisi de train, il n'y a rien&nbsp;: l'outil ne devine pas.</p>
   <li><strong>L'offre des trains</strong> vient du GTFS national « Réseau SNCF
       TGV, Intercités et TER » (données ouvertes SNCF, Licence Ouverte 2.0),
       et, pour l'Île-de-France, du GTFS « Transilien » de la même source, qui
-      donne le RER et la ligne U. Il donne des horaires théoriques, pas la
-      réalité du jour.</li>
+      donne les trains Transiliens&nbsp;: RER et ligne U. Il donne des
+      horaires théoriques, pas la réalité du jour.</li>
   <li><strong>L'état des trains</strong> vient des flux GTFS-RT Trip Updates et
       Service Alerts, rafraîchis toutes les 2 minutes et conservés 6 heures. Si
       Trip Updates est vide, SIRI ET Lite est tenté une fois. L'état affiché
       est celui connu à cet instant&nbsp;: « programmé » veut dire
       « l'horaire existe, le retard n'est pas encore connu&nbsp;», pas
       « à l'heure&nbsp;».
-      <br><strong>Les trains franciliens n'ont pas de flux temps réel ici.</strong>
-      Les RER publient leur état par SIRI sur la plateforme d'Île-de-France
-      Mobilités, qui n'est pas au format GTFS-RT. Un RER affiché
-      « programmé&nbsp;» l'est donc <em>toujours</em>, même en retard&nbsp;: c'est
-      une absence de donnée, pas une absence de retard.</li>
+      <br><strong>Les RER et Transiliens</strong> ont leur état dans le flux SIRI
+      Lite de la SNCF, lu toutes les 6 minutes. Il se rattache aux horaires par
+      le numéro du train et le code UIC de la gare. Un train que le flux ne
+      porte pas, ou qu'il ne permet pas d'identifier sans ambiguïté, reste
+      « programmé&nbsp;» : c'est une absence de donnée, pas une absence de
+      retard.</li>
   <li><strong>Les comptages</strong> viennent des gens. C'est la seule source qui
       ne soit ni un horaire théorique ni un flux automatique.</li>
   <li><strong>Le tracé de la carte</strong> suit la voie ferrée réelle, à partir
