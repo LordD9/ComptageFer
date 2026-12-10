@@ -17,7 +17,12 @@ Les résultats doivent distinguer clairement une mesure observée d'une estimati
 - **Offre** : circulations prévues ou réalisées susceptibles de parcourir le segment pendant une strate temporelle. Son origine, sa période de validité et sa complétude doivent être connues pour calculer une couverture.
 - **Année civile** : période du 1er janvier au 31 décembre, selon la date effective de service dans le fuseau `Europe/Paris`.
 
-Les identifiants historiques du projet incluent `perimetre` (`voiture` ou `um`) et `composition` (`US`, `UM2`, `UM3`). Ici, l'unité de référence est toujours la **rame complète** : US désigne une rame, UM2 deux rames complètes couplées et UM3 trois rames complètes. Une voiture/caisse est un sous-élément d'une rame ; la méthode ne calcule pas à l'échelle de la caisse. Le nom historique `voiture` n'implique donc pas que le vocabulaire de la méthode ou d'une future interface doive le reprendre : le terme à employer à l'avenir est « rame ». Le code existant n'est pas modifié par ce document.
+Les comptages stockent deux champs fermés, `composition` et `perimetre` (`COMPOSITIONS` et `PERIMETRES` dans `comptagefer/app.py`). La méthode reprend ce vocabulaire :
+
+- **`composition`** : `US` (1 rame), `UM2` (2 rames couplées) ou `UM3` (3 rames couplées), comme le dit le commentaire de `COMPOSITIONS`. Une rame peut avoir plusieurs voitures (caisses).
+- **`perimetre`** : ce que l'effectif compte. `um` : l'ensemble de la composition. `voiture` : une seule rame de la composition, comptée seule (le nom de la valeur est historique).
+- `composition` et `perimetre` vont ensemble : `_materiel` refuse l'un sans l'autre (HTTP 422). Une saisie a donc les deux, ou aucun.
+- Un détail voiture par voiture (`voitures`, `rames`) précise l'effectif. S'il omet des voitures d'une rame comptée, le comptage est **partiel** et porte `representativite` (`_repartition`, `_representativite`).
 
 ## Données brutes et normalisation
 
@@ -25,24 +30,36 @@ Les données brutes sont conservées sans modification. Toute valeur corrigée, 
 
 Les valeurs brutes ne sont pas arrondies prématurément. L'arrondi d'affichage est une étape distincte, qui ne doit pas réinjecter une valeur arrondie dans les calculs.
 
-Par convention, si le périmètre n'est pas renseigné, le comptage porte sur le train entier : coefficient 1, sans extrapolation. Un périmètre explicitement indiqué prime cette convention. Si le comptage est explicitement limité à une rame mais que la composition est inconnue, aucune extrapolation silencieuse n'est faite : la valeur reste non normalisée pour comparer un train entier.
+Par convention, une saisie sans composition ni périmètre porte sur le train entier : coefficient 1, sans extrapolation.
 
 ### Coefficients de composition proposés
 
 Les facteurs suivants sont des **placeholders expérimentaux non sourcés**, choisis pour tester une méthode plutôt que les facteurs ×2 et ×3 correspondant au simple nombre de rames. Ils ne sont ni calibrés ni validés empiriquement ; l'expérimentation ne doit pas attendre une telle validation et les facteurs pourront être amendés :
 
-- comptage portant sur une rame complète d'une UM2 : multiplier par **1,75** ;
-- comptage portant sur une rame complète d'une UM3 : multiplier par **2,7**.
+- une rame comptée seule dans une UM2 : multiplier par **1,75** (au lieu de ×2) ;
+- une rame comptée seule dans une UM3 : multiplier par **2,7** (au lieu de ×3).
 
-Ces facteurs ne s'appliquent qu'à une rame complète explicitement comptée dans une UM connue. Un train entier ou une UM complète déjà compté(e) ne reçoit pas un second coefficient, et aucun facteur par caisse n'est appliqué. Toute normalisation conserve la valeur brute immuable ; le caractère expérimental est visible dans le commentaire et dans les métadonnées de méthode.
+| `composition` | `perimetre` | Ce qui est compté | Coefficient |
+| --- | --- | --- | --- |
+| absente | absente | train entier (convention) | ×1 |
+| `US` | `um` | l'unique rame | ×1 |
+| `US` | `voiture` | l'unique rame | ×1 |
+| `UM2` | `um` | les 2 rames | ×1 |
+| `UM2` | `voiture` | 1 rame sur 2 | ×1,75 |
+| `UM3` | `um` | les 3 rames | ×1 |
+| `UM3` | `voiture` | 1 rame sur 3 | ×2,7 |
 
-Le périmètre absent ne bloque donc pas l'expérimentation : la convention est le train entier, coefficient 1. Un périmètre explicite prime ; une limitation explicite à une rame avec composition inconnue ne doit toutefois pas être extrapolée.
+Un comptage partiel (`representativite` renseignée) n'est pas normalisé : aucun facteur par voiture ou caisse n'existe, et une valeur non normalisée n'est pas arrondie à un facteur voisin. Les facteurs ne s'appliquent qu'à `perimetre=voiture` dans une UM. Un train entier ou une UM complète déjà compté(e) ne reçoit pas un second coefficient. Toute normalisation conserve la valeur brute immuable ; le caractère expérimental est visible dans le commentaire et dans les métadonnées de méthode.
+
+Une saisie sans composition ni périmètre ne bloque donc pas l'expérimentation : la convention est le train entier, coefficient 1.
 
 ## Affectation d'une observation aux segments
 
 Un **comptage unique** sur un trajet connu s'applique à chaque segment orienté élémentaire qu'il englobe, de son origine à sa destination, sans dépasser les limites de l'origine-destination. Une même valeur est attribuée à chacun de ces segments ; elle n'est pas répartie entre eux. C'est la convention retenue, pas la preuve d'une charge mesurée à chaque arrêt intermédiaire.
 
 Par exemple, une valeur relevée sur A–B–C alimente A–B et B–C avec cette même valeur. Cela ne signifie pas que le résultat A–B plus le résultat B–C représente des voyageurs distincts sur A–C.
+
+Biais connu : un comptage unique sur A–B–C attribue la même charge à A–B et à B–C, alors que la charge réelle diffère d'ordinaire sur les segments d'extrémité (montées au départ, descentes avant le terminus). Ce biais touche surtout les segments de bout de ligne ; un serpent de charge le corrige là où il existe.
 
 La séquence d'arrêts desservis du trajet GTFS ne prouve pas toutes les gares traversées par un express : un arrêt non desservi peut être absent du GTFS. Il faut alors compléter le chemin avec un référentiel du réseau indiquant les gares intermédiaires traversées. Tant que ce chemin n'est pas établi, ne pas fabriquer de segments non élémentaires (par exemple A–C s'il existe une gare B intermédiaire) ; aucun segment inconnu ne vaut zéro. Une reconstruction ambiguë est exclue jusqu'à résolution.
 
@@ -108,7 +125,7 @@ L'offre théorique SNCF GTFS de l'année civile doit être reconstruite ou archi
 
 Une synthèse complète requiert une offre annuelle connue et au moins une circulation admissible dans chaque catégorie active (offre positive), ainsi que le seuil de démarrage de cinq circulations réparties dans les trois catégories semaine hors vacances lorsqu'elles sont actives. Une catégorie dont l'offre historique est inconnue interdit de déclarer la couverture complète ; elle n'est pas assimilée à une catégorie sans offre. Le seuil de cinq est pragmatique et n'est pas validé statistiquement ; il ne faut pas présenter la méthode comme scientifiquement calibrée.
 
-Une synthèse partielle présente le volume annuel des seules catégories couvertes, sans compléter les week-ends ou vacances manquants et sans l'appeler estimation de l'année pleine. Elle comporte un booléen `partial=true` et un champ `commentaire` expliquant les catégories absentes ou l'offre inconnue ; une synthèse complète porte `partial=false`. Les normalisations expérimentales sont également signalées dans `commentaire`, mais ne rendent pas à elles seules la synthèse partielle. Afficher le nombre de comptages bruts, le nombre de circulations utilisées (notamment si fusion/dédoublonnage), et leur répartition dans les catégories. Masquer les segments sans valeur. Une charge nulle réellement comptée avec une fiabilité positive reste une valeur valide : c'est l'absence de données qui ne devient jamais zéro. Aucun intervalle de confiance n'est obligatoire pour cet affichage expérimental.
+Une synthèse partielle présente le volume annuel des seules catégories couvertes, sans compléter les week-ends ou vacances manquants et sans l'appeler estimation de l'année pleine. Elle comporte un booléen `partial=true` et un champ `commentaire` expliquant les catégories absentes ou l'offre inconnue ; une synthèse complète porte `partial=false`. Les normalisations expérimentales sont également signalées dans `commentaire`, mais ne rendent pas à elles seules la synthèse partielle. Afficher le nombre de comptages bruts, le nombre de circulations utilisées (notamment si fusion/dédoublonnage), et leur répartition dans les catégories. Masquer les segments sans valeur. Pour qualifier l'incertitude sans intervalle de confiance, afficher à côté de `partial` un libellé qualitatif, par exemple le nombre de circulations comptées par strate (« 2 en pointe du matin, 1 en pointe du soir, 0 en heures creuses »), plutôt qu'une seule valeur. Une charge nulle réellement comptée avec une fiabilité positive reste une valeur valide : c'est l'absence de données qui ne devient jamais zéro. Aucun intervalle de confiance n'est obligatoire pour cet affichage expérimental.
 
 Conserver de préférence la version de méthode, l'année, l'unité, le périmètre et les marqueurs expérimentaux. Ces métadonnées améliorent la traçabilité mais ne sont pas un blocage en soi. Les valeurs brutes et normalisées restent distinguables.
 
@@ -118,15 +135,11 @@ La couverture de l'offre par les strates suffisamment documentées peut être ex
 
 Un volume de voyageurs.kilomètres se déduit des passages par segment multipliés par la longueur de chaque segment parcouru. Les segments doivent former une partition sans chevauchement et les longueurs doivent suivre la voie, avec une source et une version traçables ; une distance en ligne droite n'est pas un substitut silencieux. Cette somme est un volume de transport, jamais un nombre de voyageurs uniques. Une longueur inconnue bloque le total du périmètre ou donne un résultat explicitement partiel, selon la même règle de publication stricte.
 
-## Export : exigence future, non livrée ici
+## Export : livré
 
-L'export actuel de publication dans `comptagefer/publish.py` (`render_csv`, lignes 45–104) expose les statuts `precedent`, `courant` et `suivant` via `_photo_status` ; il ne publie pas pour chacun l'identité complète, la date ni le type. Le calcul de trajets dans `comptagefer/timetable.py` (`listed_trips`) et le test `tests/test_timetable.py::test_four_hour_list_keeps_type_delay_and_both_neighbour_pairs` montrent que les deux voisins de même type sont déjà distingués dans les données calculées.
+Le CSV exporte déjà les cinq rôles `precedent`, `precedent_meme_type`, `courant`, `suivant` et `suivant_meme_type`. `render_csv` dans `comptagefer/publish.py` écrit leurs statuts via `_photo_status`, à partir de l'instantané figé du comptage. `listed_trips` et `_brief` dans `comptagefer/timetable.py` calculent les voisins ; `tests/test_csv_etats.py` couvre le rendu. Le CSV téléchargeable et celui publié sur data.gouv partagent `render_csv`.
 
-L'exigence future est limitée aux cinq rôles `precedent`, `precedent_meme_type`, `courant`, `suivant` et `suivant_meme_type`, selon les conventions existantes, dont les deux noms ajoutés exactement comme écrits. Elle ne requiert pas de nouvelles colonnes d'identité, type, source, départ ou capture. Aucun changement d'export n'est inclus dans cette proposition documentaire.
-
-Les données de trajets voisines déjà calculées dans `_brief` et le rendu actuel des statuts restent le point d'appui ; ne pas élargir la demande à des métadonnées supplémentaires. Le CSV téléchargeable et celui publié via l'API/data.gouv doivent partager le même rendu.
-
-L'export doit partir d'un instantané figé, pas d'une relecture du GTFS ou du temps réel courant. Un champ indisponible reste vide ; il ne devient ni zéro ni une valeur normale supposée. Aucun `compte_id` ne doit être exporté. Ce document ne modifie ni l'export, ni l'API, ni la page méthode, ni les tests.
+Le CSV ne porte que les statuts, pas l'identité, la date ni le type des voisins. Un champ indisponible reste vide ; il ne devient ni zéro ni une valeur normale supposée. Aucun `compte_id` n'est exporté. Ce document ne modifie ni l'export, ni l'API, ni la page méthode.
 
 ## Petits cas de vérification à prévoir
 
@@ -141,8 +154,9 @@ Ces cas sont des scénarios pour de futurs tests de la méthode ; ils ne sont pa
 - **Train vide compté** : un effectif réellement nul de fiabilité positive est conservé, pas assimilé à une donnée manquante.
 - **Pointe seulement** : des observations nombreuses concentrées sur la pointe ne suffisent pas à publier un total annuel strict si d'autres strates actives restent insuffisamment couvertes.
 - **Offre inconnue** : sans nombre d'offre annuel fiable, la couverture correspondante n'est pas déclarée complète et aucun total strict n'est publié.
-- **UM entière** : une UM complète n'est pas multipliée une seconde fois ; une rame complète comptée dans une UM connue reçoit seulement le facteur expérimental correspondant.
-- **Périmètre absent** : le comptage porte par convention sur le train entier, coefficient 1 ; un périmètre explicite prime.
+- **UM entière** : `perimetre=um` n'est pas multiplié ; `perimetre=voiture` dans une UM2 ou UM3 reçoit seulement le facteur expérimental correspondant.
+- **Composition et périmètre absents** : le comptage porte par convention sur le train entier, coefficient 1.
+- **Comptage partiel** : un comptage avec voitures passées n'est pas normalisé.
 - **Voisins absents** : si un trajet voisin n'est pas disponible dans l'instantané, les champs de son rôle restent vides, sans valeur de remplacement.
 
 ## Décisions et points à trancher
@@ -156,10 +170,10 @@ Ces cas sont des scénarios pour de futurs tests de la méthode ; ils ne sont pa
 - Les données brutes restent immuables ; normalisation et estimation sont séparées et qualifiées.
 - Un trou, une annulation, une donnée inconnue ou un conflit ne vaut pas automatiquement zéro.
 - La représentativité requiert une variété temporelle ; la seule abondance de comptages en pointe ne suffit pas.
-- Le comptage porte par défaut sur le train entier, sauf périmètre explicitement limité à une rame complète. Les facteurs expérimentaux non sourcés 1,75 (rame en UM2) et 2,7 (rame en UM3) sont des valeurs provisoires amendables, sans seconde multiplication pour un train/UM entier.
+- Le comptage porte par défaut sur le train entier, sauf `perimetre=voiture` dans une UM connue. Les facteurs expérimentaux non sourcés 1,75 (UM2) et 2,7 (UM3) sont des valeurs provisoires amendables, sans seconde multiplication pour un train/UM entier.
 - Le démarrage partiel exige cinq circulations admissibles au total, avec au moins une dans chaque catégorie de semaine hors vacances. Les vacances remplacent les catégories ordinaires, tous jours et horaires confondus, avec un groupe été distinct.
 - Les relevés d'une même circulation sont fusionnés par moyenne pondérée de fiabilité ; un score nul n'apporte aucun poids. L'affichage donne les nombres de comptages et leur répartition, `partial` et `commentaire`, sans segment dépourvu de valeur.
-- Le futur export doit distinguer cinq rôles de trajets et s'appuyer sur un instantané figé.
+- L'export distingue déjà cinq rôles de trajets à partir d'un instantané figé.
 
 ### Questions non tranchées et prérequis d'implémentation
 
@@ -171,3 +185,7 @@ Ces cas sont des scénarios pour de futurs tests de la méthode ; ils ne sont pa
 6. Quelle convention adopter lorsqu'une catégorie active n'a pas d'offre historique connue ? Ne pas l'assimiler à une catégorie sans offre.
 
 Les facteurs de normalisation et le seuil de démarrage sont des choix expérimentaux, pas des paramètres scientifiquement validés. Les questions restantes ci-dessus portent sur les sources et conventions à arrêter ; elles ne rétablissent pas les anciens blocages concernant le périmètre absent, l'attente d'une validation empirique des facteurs, l'intervalle de confiance ou des seuils statistiques non spécifiés.
+
+## Statut et suite
+
+La méthode est écrite, aucun calcul annuel n'est livré. Ni l'export, ni le calcul, ni la page `/methode` ne changent avec ce document. Une suppression conservée ne devient pas, à elle seule, un report chiffré. Reste à arrêter les questions ci-dessus avant d'implémenter : archive historique de l'offre GTFS, calendrier scolaire et rattachement géographique, gares traversées sans arrêt, poids d'une circulation après fusion. L'estimation affichera toujours son dénominateur.
