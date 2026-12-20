@@ -156,6 +156,7 @@ PAGE = """<!doctype html>
        <button class="hidden" id="voiture-next" type="button">Suivant</button></p>
     <p><button class="ghost hidden" id="voiture-skip" type="button">Je ne compte pas cette voiture</button></p>
     <div class="counter" id="counter">
+      <p class="hint" id="counter-aide">Les boutons s'additionnent au total affiché. Comptez en marchant dans le train&nbsp;: +1 pour une personne, +5, +10 ou +20 pour un groupe que vous voyez d'un coup d'œil. −1 et −10 corrigent une erreur. Vous pouvez aussi taper le nombre directement.</p>
       <div class="counter-row"><button type="button" id="plus1">+1</button><button type="button" id="plus5">+5</button>
       <button type="button" id="plus10">+10</button><button type="button" id="plus20">+20</button></div>
       <div class="counter-row counter-entry"><label for="passengers">Nombre de voyageurs</label>
