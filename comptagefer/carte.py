@@ -55,6 +55,7 @@ def counted_features(stops_database: Path, rows: list[dict]) -> list[dict]:
     échappés ici, une fois, et la page comme le script s'en servent tels quels.
     """
     places = _coordinates(stops_database)
+    stations = _stations(stops_database)
     reseau = _reseau()
     features = []
     for row in rows:
@@ -74,7 +75,7 @@ def counted_features(stops_database: Path, rows: list[dict]) -> list[dict]:
                 placables.append(name or stop_id)
         if len(points) < 2:
             continue
-        trace, droite = _trace_reseau(points, reseau)
+        trace, droite = _trace_reseau(_etapes(row, points, places, stations), reseau)
         kind = row.get("kind") or "count"
         # La charge est calculée en même temps que les points, parce que les
         # deux portent la même liste d'arrêts. Les calculer séparément
@@ -240,6 +241,55 @@ def _trace_reseau(
         else:
             trace.extend(chemin[1:])
     return trace, droite
+
+
+def _etapes(
+    row: dict,
+    points: list[list[float]],
+    places: dict[str, tuple[float, float]],
+    stations: dict[str, str],
+) -> list[list[float]]:
+    """Les points par lesquels router : les arrêts du train, quand on les a.
+
+    Un comptage unique n'a que deux gares. Routé de l'une à l'autre, le plus
+    court chemin du réseau n'est pas forcément celui du train, et un trou du
+    réseau le fait passer ailleurs : Grenoble–Gap passait par Avignon. Le
+    trajet figé au comptage donne les arrêts intermédiaires, et on route d'un
+    arrêt au suivant. Les deux bouts restent les marqueurs.
+    """
+    trajet = row.get("trajet")
+    arrets = trajet.get("arrets") if isinstance(trajet, dict) else None
+    if len(points) != 2 or not isinstance(arrets, list):
+        return points
+
+    def gare(stop_id: object) -> str:
+        return stations.get(str(stop_id or ""), str(stop_id or ""))
+
+    ids = [str(arret.get("stop_id") or "") for arret in arrets if isinstance(arret, dict)]
+    gares = [gare(stop_id) for stop_id in ids]
+    origine, terminus = gare(row.get("origin_stop_id")), gare(row.get("destination_stop_id"))
+    if origine not in gares:
+        return points
+    debut = gares.index(origine)
+    fin = next((i for i in range(debut + 1, len(gares)) if gares[i] == terminus), None)
+    if fin is None:
+        return points
+    milieu = [[places[s][1], places[s][0]] for s in ids[debut + 1 : fin] if s in places]
+    return [points[0], *milieu, points[-1]]
+
+
+def _stations(stops_database: Path) -> dict[str, str]:
+    """stop_id -> gare parente, pour reconnaître une gare sous ses deux noms.
+
+    Le comptage garde la gare choisie (souvent la StopArea), le trajet garde
+    les StopPoint du GTFS : sans ce lien, aucune ne se retrouverait.
+    """
+    if not Path(stops_database).exists():
+        return {}
+    from comptagefer.offer import open_stops
+
+    with open_stops(stops_database) as connection:
+        return dict(connection.execute("SELECT stop_id, parent FROM stop WHERE parent IS NOT NULL"))
 
 
 def _trace(row: dict) -> list[tuple[str, str]]:

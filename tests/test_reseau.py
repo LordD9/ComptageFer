@@ -31,6 +31,13 @@ BORDEAUX = [-0.556697, 44.825873]  # Saint-Jean
 NANTES = [-1.542357, 47.216148]
 # Un point en pleine campagne, loin de toute voie.
 RURAL = [3.1, 46.9]
+# Gares prises dans le stops.txt du GTFS SNCF (déc. 2026), en [lon, lat].
+# Mâlain et Blaisy-Bas tombent sur la même arête de 58 km.
+MALAIN = [4.809186, 47.327183]
+BLAISY_BAS = [4.740814, 47.373829]
+# Le réseau Cerema s'interrompt à 1,3 km de Veynes : Grenoble–Gap n'y est pas relié.
+GRENOBLE = [5.714548, 45.191491]
+GAP = [6.085669, 44.563714]
 
 
 def test_the_shipped_network_is_readable_and_usable():
@@ -95,6 +102,29 @@ def test_an_unreachable_pair_returns_none_rather_than_a_made_up_path():
     assert r is not None
     # Un point hors d'Europe n'a aucune voie, il ne rend donc pas de chemin.
     assert r.chemin([0.0, 0.0], BORDEAUX) is None
+
+
+def test_two_stations_on_the_same_edge_take_the_track_between_them():
+    """Deux gares voisines ne vont pas au bout de l'arête pour en revenir.
+
+    Mâlain–Blaisy-Bas fait 7 km à vol d'oiseau. Avant, le tracé allait à
+    l'extrémité de l'arête et revenait : 47 km.
+    """
+    r = module.reseau()
+    assert r is not None
+    trace = r.chemin(MALAIN, BLAISY_BAS)
+    assert trace is not None
+    assert _longueur(trace) < 1.5 * _longueur([MALAIN, BLAISY_BAS])
+
+
+def test_a_path_through_a_hole_in_the_network_is_refused():
+    """Un détour absurde rend None, et la carte trace droit en le disant.
+
+    Grenoble–Gap passait par Avignon : 441 km pour 73 à vol d'oiseau.
+    """
+    r = module.reseau()
+    assert r is not None
+    assert r.chemin(GRENOBLE, GAP) is None
 
 
 def test_the_route_starts_and_ends_on_the_two_stations():

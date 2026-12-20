@@ -34,6 +34,13 @@ STOPS = [
     ("StopPoint:VienneB", "Vienne voie 2", "StopArea:Vienne", "", ""),
     # Une gare sans position du tout : rien à dessiner pour elle.
     ("StopArea:Nulle", "Gare fantôme", "", "", ""),
+    # La ligne des Alpes, prise dans le stops.txt du GTFS SNCF (déc. 2026).
+    ("StopArea:Grenoble", "Grenoble", "", 45.191491, 5.714548),
+    ("StopPoint:GrenobleA", "Grenoble", "StopArea:Grenoble", 45.191491, 5.714548),
+    ("StopPoint:ClellesA", "Clelles - Mens", "", 44.827269, 5.605028),
+    ("StopPoint:VeynesA", "Veynes Dévoluy", "", 44.532019, 5.815807),
+    ("StopArea:Gap", "Gap", "", 44.563714, 6.085669),
+    ("StopPoint:GapA", "Gap", "StopArea:Gap", 44.563714, 6.085669),
 ]
 
 
@@ -184,6 +191,38 @@ def test_a_snake_routes_each_leg_and_still_passes_through_every_stop(tmp_path):
     assert _trace_passe_par(feature["trace"], feature["points"][1]), (
         "le tracé doit passer près de Vienne"
     )
+
+
+def test_a_count_follows_the_stops_of_its_train(tmp_path):
+    """Un comptage unique passe par les arrêts de son train, pas par le plus court.
+
+    Routé de Grenoble à Gap seulement, le tracé passait par Avignon. Le
+    trajet figé au comptage donne Clelles et Veynes, et le tracé y passe.
+    Les marqueurs et la charge restent ceux du comptage : deux gares.
+    """
+    stops = _stops_db(tmp_path)
+    arrets = ["StopPoint:GrenobleA", "StopPoint:ClellesA", "StopPoint:VeynesA", "StopPoint:GapA"]
+    feature = counted_features(
+        stops,
+        [
+            {
+                "client_id": "alpes",
+                "kind": "count",
+                "origin_stop_id": "StopArea:Grenoble",
+                "destination_stop_id": "StopArea:Gap",
+                "origin_name": "Grenoble",
+                "destination_name": "Gap",
+                "passengers": 30,
+                "legs": None,
+                "trajet": {"trip_id": "T", "arrets": [{"stop_id": a} for a in arrets]},
+            }
+        ],
+    )[0]
+    assert len(feature["points"]) == 2
+    assert feature["charge"] == [30, 30]
+    assert _trace_passe_par(feature["trace"], [44.827269, 5.605028]), "le tracé doit passer à Clelles"
+    assert _trace_passe_par(feature["trace"], [44.532019, 5.815807]), "le tracé doit passer à Veynes"
+    assert min(lat for lat, _ in feature["trace"]) > 44.4, "le tracé descend vers Avignon"
 
 
 def _trace_passe_par(trace: list[list[float]], arret: list[float], tolerance_m: float = 200.0):

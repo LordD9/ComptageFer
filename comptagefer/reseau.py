@@ -70,6 +70,12 @@ CASE_M = 200.0
 # 93 % du réseau — la borne coupait des trajets qui existent. Elle ne protège
 # plus que d'une boucle, ce qui suffit.
 BUDGET_NOEUDS = 5_000
+# Au-delà de ce rapport entre la voie trouvée et la ligne droite, le chemin
+# passe par un trou du réseau (Grenoble–Gap par Avignon) et on rend None : un
+# segment droit annoncé vaut mieux qu'un détour inventé. Mesuré sur les couples
+# d'arrêts consécutifs du GTFS SNCF (déc. 2026) : la médiane est à 1,1, le
+# 90e centile à 1,3, et moins de 2 % dépassent 3.
+DETOUR_MAX = 3.0
 # Précision des coordonnées stockées, en décimales. Cinq font ~1 m, et c'est
 # aussi l'unité du décodage des polylignes différentielles.
 PRECISION = 5
@@ -245,6 +251,9 @@ class Reseau:
             (accroche_b[1], self._descend(point_b, accroche_b, False)),
         ]
         meilleure, longueur = None, float("inf")
+        direct = self._sur_la_meme_arete(point_a, accroche_a, point_b, accroche_b)
+        if direct is not None:
+            meilleure, longueur = direct, self._longueur(direct)
         for noeud_a, chemin_a in options_a:
             for noeud_b, chemin_b in options_b:
                 suite = self._route(noeud_a, noeud_b)
@@ -260,7 +269,30 @@ class Reseau:
                 cout = self._longueur(candidat)
                 if cout < longueur:
                     meilleure, longueur = candidat, cout
+        droit = self._longueur([point_a, point_b])
+        if droit > 0 and longueur > DETOUR_MAX * droit:
+            return None
         return meilleure
+
+    def _sur_la_meme_arete(self, point_a, accroche_a, point_b, accroche_b) -> list[list[float]] | None:
+        """Le morceau de voie entre deux points accrochés à la même arête.
+
+        Sans lui, deux gares voisines sur une arête de 58 km passaient par
+        l'extrémité de l'arête et revenaient : Mâlain–Blaisy-Bas faisait 47 km
+        au lieu de 7.
+        """
+        depart, arrivee, index_a, _ = accroche_a
+        index_b = accroche_b[2]
+        if accroche_b[:2] == (arrivee, depart):
+            index_b = len(self.traces[(depart, arrivee)]) - 1 - index_b
+        elif accroche_b[:2] != (depart, arrivee):
+            return None
+        trace = self.traces[(depart, arrivee)]
+        if index_a <= index_b:
+            milieu = trace[index_a : index_b + 1]
+        else:
+            milieu = trace[index_b : index_a + 1][::-1]
+        return [point_a] + [list(p) for p in milieu] + [point_b]
 
     def _longueur(self, points: list[list[float]]) -> float:
         return sum(
